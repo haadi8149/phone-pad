@@ -1,0 +1,792 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import '../pad_state.dart';
+
+class LanAdapter {
+  final String name;
+  final String ip;
+  const LanAdapter(this.name, this.ip);
+
+  bool get isWifi {
+    final n = name.toLowerCase();
+    return n.contains('wi-fi') || n.contains('wifi') || n.contains('wlan') || n.contains('wireless');
+  }
+
+  bool get isVirtual {
+    final n = name.toLowerCase();
+    return n.contains('vethernet') || n.contains('virtual') || n.contains('wsl') || n.contains('hyper-v');
+  }
+
+  String get label {
+    if (isWifi) return 'Wi-Fi  ·  $ip';
+    if (isVirtual) return 'Virtual  ·  $ip';
+    if (name.toLowerCase().contains('ethernet')) return 'Ethernet  ·  $ip';
+    return '$name  ·  $ip';
+  }
+}
+
+class PadHost {
+  HttpServer? _server;
+  HttpServer? _secure;
+  WebSocket? _socket;
+  String advertiseIp = '';
+  bool browserOnly = false;
+  final void Function(PadFrame frame) onPad;
+  final void Function(Uint8List pcm) onPhoneMic;
+  final void Function(bool phoneMic, bool pcMic) onAudioFlags;
+  final void Function(bool connected) onConnection;
+
+  PadHost({
+    required this.onPad,
+    required this.onPhoneMic,
+    required this.onAudioFlags,
+    required this.onConnection,
+  });
+
+  bool get connected => _socket != null;
+  int get httpPort => _server?.port ?? 8080;
+  int get httpsPort => _secure?.port ?? 8443;
+
+  void disconnectPhone() {
+    _socket?.close();
+  }
+
+  Future<String> start() async {
+    final adapters = await listAdapters();
+    if (advertiseIp.isEmpty) {
+      advertiseIp = (adapters.where((a) => a.isWifi).followedBy(adapters)).firstOrNull?.ip ?? '127.0.0.1';
+    }
+    if (_server != null) return joinUrl;
+    HttpServer? server;
+    for (var port = 8080; port < 8090; port++) {
+      try {
+        server = await HttpServer.bind(InternetAddress.anyIPv4, port);
+        break;
+      } on SocketException {
+        server = null;
+      }
+    }
+    if (server == null) {
+      throw StateError('Another Phone Pad window is still using the connection. Close it, then press Finish.');
+    }
+    final bound = server;
+    _server = bound;
+    bound.listen(_serve);
+    try {
+      final tls = await _tlsContext([for (final adapter in adapters) adapter.ip]);
+      if (tls != null) {
+        for (var port = 8443; port < 8450; port++) {
+          try {
+            _secure = await HttpServer.bindSecure(InternetAddress.anyIPv4, port, tls);
+            break;
+          } on SocketException {
+            _secure = null;
+          }
+        }
+        _secure?.listen(_serve);
+      }
+    } catch (_) {}
+    return joinUrl;
+  }
+
+  Future<SecurityContext?> _tlsContext(List<String> adapterIps) async {
+    try {
+      final root = Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path;
+      final dir = Directory('$root\\PhonePad');
+      dir.createSync(recursive: true);
+      final pfx = File('${dir.path}\\phonepad.pfx');
+      final stamp = File('${dir.path}\\phonepad.ip');
+      final unique = <String>{...adapterIps, advertiseIp, '127.0.0.1'}.where((ip) => ip.isNotEmpty).toList()
+        ..sort();
+      final mark = unique.join(',');
+      final sanParts = unique.map((ip) => 'IPAddress=$ip').join('&');
+      final need = !pfx.existsSync() || !stamp.existsSync() || stamp.readAsStringSync().trim() != mark;
+      if (need) {
+        try {
+          if (pfx.existsSync()) pfx.deleteSync();
+        } catch (_) {}
+        final script = File('${dir.path}\\makecert.ps1');
+        final out = pfx.path.replaceAll('\\', '/');
+        script.writeAsStringSync('''
+\$ErrorActionPreference = 'Stop'
+\$out = '$out'
+Get-ChildItem Cert:\\CurrentUser\\My -ErrorAction SilentlyContinue | Where-Object { \$_.FriendlyName -eq 'PhonePad' } | Remove-Item -Force -ErrorAction SilentlyContinue
+\$cert = \$null
+try {
+  \$san = "2.5.29.17={text}$sanParts&DNSName=localhost"
+  \$cert = New-SelfSignedCertificate -Subject "CN=PhonePad" -TextExtension @(\$san) -CertStoreLocation "Cert:\\CurrentUser\\My" -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(5) -NotBefore ((Get-Date).AddDays(-1)) -FriendlyName PhonePad -HashAlgorithm SHA256 -KeyLength 2048
+} catch {
+  \$cert = New-SelfSignedCertificate -Subject "CN=PhonePad" -DnsName ${unique.map((ip) => '"$ip"').join(',')},"localhost" -CertStoreLocation "Cert:\\CurrentUser\\My" -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(5) -FriendlyName PhonePad -HashAlgorithm SHA256 -KeyLength 2048
+}
+\$pwd = ConvertTo-SecureString "phonepad" -AsPlainText -Force
+Export-PfxCertificate -Cert \$cert -FilePath \$out -Password \$pwd | Out-Null
+''');
+        await Process.run('powershell', [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          script.path,
+        ]);
+        if (pfx.existsSync()) stamp.writeAsStringSync(mark);
+      }
+      if (!pfx.existsSync()) return null;
+      final ctx = SecurityContext();
+      final bytes = pfx.readAsBytesSync();
+      ctx.useCertificateChainBytes(bytes, password: 'phonepad');
+      ctx.usePrivateKeyBytes(bytes, password: 'phonepad');
+      return ctx;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  File? _partFile(String name) {
+    const allowed = {
+      'shell.png',
+      'lt.png', 'rt.png', 'lb.png', 'rb.png',
+      'btn_a.png', 'btn_b.png', 'btn_x.png', 'btn_y.png',
+      'stick_cap.png', 'ring.png', 'dpad.png', 'guide.png',
+      'view_btn.png', 'menu_btn.png', 'share.png',
+    };
+    if (!allowed.contains(name)) return null;
+    final exeDir = File(Platform.resolvedExecutable).parent.path;
+    final here = Directory.current.path;
+    for (final path in <String>[
+      '$exeDir\\data\\flutter_assets\\assets\\controller\\parts\\$name',
+      '$here\\build\\windows\\x64\\runner\\Debug\\data\\flutter_assets\\assets\\controller\\parts\\$name',
+      '$here\\assets\\controller\\parts\\$name',
+    ]) {
+      final file = File(path);
+      if (file.existsSync()) return file;
+    }
+    return null;
+  }
+
+  Future<void> _servePart(HttpRequest request) async {
+    final name = request.uri.pathSegments.isEmpty ? '' : request.uri.pathSegments.last;
+    final file = _partFile(name);
+    if (file == null) {
+      request.response.statusCode = HttpStatus.notFound;
+      await request.response.close();
+      return;
+    }
+    request.response.headers.contentType = ContentType('image', 'png');
+    request.response.headers.set('Cache-Control', 'no-store');
+    await request.response.addStream(file.openRead());
+    await request.response.close();
+  }
+
+  Future<void> _serve(HttpRequest request) async {
+      if (request.uri.path.startsWith('/parts/')) {
+        await _servePart(request);
+        return;
+      }
+      if (request.uri.path == '/ws' && WebSocketTransformer.isUpgradeRequest(request)) {
+        final socket = await WebSocketTransformer.upgrade(request);
+        await _socket?.close();
+        _socket = socket;
+        onConnection(true);
+        socket.listen(
+          (data) {
+            if (data is String) {
+              final map = jsonDecode(data);
+              if (map is! Map) return;
+              if (map['op'] == 'cfg') {
+                onAudioFlags(map['phoneMic'] == true, map['pcMic'] == true);
+                return;
+              }
+              final frame = PadFrame()
+                ..buttons = (map['b'] as num?)?.toInt() ?? 0
+                ..lx = (map['lx'] as num?)?.toDouble() ?? 0
+                ..ly = (map['ly'] as num?)?.toDouble() ?? 0
+                ..rx = (map['rx'] as num?)?.toDouble() ?? 0
+                ..ry = (map['ry'] as num?)?.toDouble() ?? 0
+                ..lt = (map['lt'] as num?)?.toDouble() ?? 0
+                ..rt = (map['rt'] as num?)?.toDouble() ?? 0;
+              onPad(frame);
+              return;
+            }
+            if (data is List<int> && data.length > 1 && data.first == 1) {
+              onPhoneMic(Uint8List.fromList(data.sublist(1)));
+            } else if (data is ByteBuffer) {
+              final bytes = data.asUint8List();
+              if (bytes.length > 1 && bytes.first == 1) onPhoneMic(bytes.sublist(1));
+            }
+          },
+          onDone: () => _drop(socket),
+          onError: (_) => _drop(socket),
+        );
+        return;
+      }
+      request.response.headers.contentType = ContentType('text', 'html', charset: 'utf-8');
+      request.response.headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+      request.response.headers.set('Pragma', 'no-cache');
+      request.response.headers.set('Expires', '0');
+      final wantPlay = browserOnly || request.uri.path == '/play' || request.uri.path.isEmpty || request.uri.path == '/';
+      final page = wantPlay ? _playPage : _joinPage(advertiseIp, _server?.port ?? 8080);
+      request.response.write(page);
+      await request.response.close();
+  }
+
+  static const assetVersion = '29';
+
+  String get joinUrl {
+    final secure = _secure;
+    if (secure != null) {
+      return 'https://$advertiseIp:${secure.port}/play?v=$assetVersion';
+    }
+    final port = _server?.port ?? 8080;
+    return 'http://$advertiseIp:$port/play?v=$assetVersion';
+  }
+
+  static Future<List<LanAdapter>> listAdapters() async {
+    final found = <LanAdapter>[];
+    for (final interface in await NetworkInterface.list(type: InternetAddressType.IPv4, includeLinkLocal: false)) {
+      for (final address in interface.addresses) {
+        if (address.isLoopback) continue;
+        final ip = address.address;
+        if (ip.startsWith('169.254.')) continue;
+        found.add(LanAdapter(interface.name, ip));
+      }
+    }
+    final unique = <String, LanAdapter>{};
+    for (final adapter in found) {
+      unique.putIfAbsent(adapter.ip, () => adapter);
+    }
+    final list = unique.values.toList();
+    list.sort((a, b) {
+      int rank(LanAdapter item) => item.isWifi ? 0 : item.isVirtual ? 2 : 1;
+      return rank(a).compareTo(rank(b));
+    });
+    return list;
+  }
+
+  void sendFlags(bool phoneMic, bool pcMic, {double lookSens = 2, double moveSens = 1, bool invertLook = false}) {
+    _sendText(jsonEncode({
+      'op': 'cfg',
+      'phoneMic': phoneMic,
+      'pcMic': pcMic,
+      'lookSens': lookSens,
+      'moveSens': moveSens,
+      'invertLook': invertLook,
+    }));
+  }
+
+  final BytesBuilder _micOut = BytesBuilder(copy: false);
+
+  void sendMic(Uint8List pcm) {
+    final socket = _socket;
+    if (socket == null || socket.readyState != WebSocket.open || pcm.isEmpty) return;
+    _micOut.add(pcm);
+    const chunk = 960;
+    while (_micOut.length >= chunk) {
+      final all = _micOut.toBytes();
+      _micOut.clear();
+      if (all.length > chunk) _micOut.add(all.sublist(chunk));
+      final packet = Uint8List(chunk + 1);
+      packet[0] = 2;
+      packet.setAll(1, all.sublist(0, chunk));
+      socket.add(packet);
+    }
+  }
+
+  Future<void> close() async {
+    _micOut.clear();
+    await _socket?.close();
+    _socket = null;
+    await _server?.close(force: true);
+    await _secure?.close(force: true);
+    _server = null;
+    _secure = null;
+  }
+
+  void _drop(WebSocket socket) {
+    _micOut.clear();
+    if (_socket != socket) return;
+    _socket = null;
+    onConnection(false);
+  }
+
+  void _sendText(String text) {
+    final socket = _socket;
+    if (socket == null || socket.readyState != WebSocket.open) return;
+    socket.add(text);
+  }
+}
+
+String _joinPage(String ip, int port) => '''
+<html><head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phone Pad</title>
+<style>
+  body { font-family: -apple-system, Segoe UI, sans-serif; background: #0b0c10; color: #f5f5f7; display: grid; place-items: center; min-height: 100dvh; margin: 0; }
+  a { color: #0a84ff; }
+</style>
+</head><body>
+<p>Open this on your phone to use it as a controller.</p>
+<p><a href="/play?v=${PadHost.assetVersion}">Open the controller</a></p>
+<script>
+  location.replace('/play?v=${PadHost.assetVersion}');
+</script>
+</body></html>
+''';
+
+const String _playPage = r'''
+<!DOCTYPE html>
+<html><head>
+<meta charset="utf-8">
+<meta http-equiv="Cache-Control" content="no-store">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@24,500,0,0">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Phone Pad</title>
+<style>
+  :root {
+    --bg: #0c0d11;
+    --ink: #f5f5f7;
+    --muted: #9aa1ad;
+    --border: #3c424c;
+    --safe-t: env(safe-area-inset-top, 0px);
+    --safe-b: env(safe-area-inset-bottom, 0px);
+    --safe-l: env(safe-area-inset-left, 0px);
+    --safe-r: env(safe-area-inset-right, 0px);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); font-family: -apple-system, Segoe UI, sans-serif; touch-action: none; overflow: hidden; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+  body { height: 100dvh; max-height: 100dvh; }
+  button { border: 0; color: inherit; font-weight: 700; padding: 0; touch-action: none; user-select: none; background: none; }
+  .material-symbols-outlined { font-size: clamp(13px, 3.2vh, 18px); line-height: 1; pointer-events: none; font-variation-settings: 'FILL' 0, 'wght' 500, 'GRAD' 0, 'opsz' 24; }
+  .scene { position: relative; height: 100%; min-height: 0; }
+  .chip {
+    display: flex; align-items: center; justify-content: center;
+    background: #1c1f26; color: var(--muted);
+    border: 1px solid var(--border);
+  }
+  .chip.on { background: #ececec; color: #111; border-color: #d8d8de; }
+  .extras { position: absolute; left: 50%; top: max(2px, var(--safe-t)); transform: translateX(-50%); z-index: 8; display: flex; gap: 5px; padding: 2px 5px; border-radius: 999px; background: rgba(12,13,17,.75); border: 1px solid var(--border); }
+  .extras button { width: 24px; height: 24px; border-radius: 999px; }
+  .pad {
+    position: absolute;
+    left: 50%; top: 50%;
+    transform: translate(-50%, -50%);
+    width: min(calc(100vw - var(--safe-l) - var(--safe-r) - 4px), calc((100dvh - var(--safe-t) - var(--safe-b) - 8px) * 818 / 537));
+    aspect-ratio: 818 / 537;
+    height: auto;
+    z-index: 1;
+  }
+  .shell { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; pointer-events: none; }
+  .piece, .stick { position: absolute; transform: translate(-50%, -50%); }
+  .piece img, .dpad > img { width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+  .piece.on, .stick.clicked { filter: brightness(1.28) drop-shadow(0 0 10px #fff); }
+  .piece.on { transform: translate(-50%, -50%) scale(.9); }
+  .stick { z-index: 6; width: 16.5%; aspect-ratio: 1; height: auto; }
+  .y, .x, .b, .a, .stick, .dpad { z-index: 7; }
+  .grip {
+    position: absolute;
+    z-index: 3;
+    display: flex;
+    transform: none;
+    padding: 0;
+    touch-action: none;
+  }
+  .grip.on { transform: none; filter: none; }
+  .grip.on img { transform: scale(.94); filter: brightness(1.3) drop-shadow(0 0 12px #fff); }
+  .grip img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    pointer-events: none;
+    filter: drop-shadow(0 6px 14px rgba(0,0,0,.55));
+  }
+  .lt, .rt { width: 21%; height: 19%; }
+  .lb, .rb { width: 18%; height: 14%; }
+  .lt { left: 0; top: 1%; align-items: flex-end; justify-content: flex-end; }
+  .rt { right: 0; top: 1%; left: auto; align-items: flex-end; justify-content: flex-start; }
+  .lb { left: 0; top: 17%; align-items: flex-start; justify-content: flex-end; }
+  .rb { right: 0; top: 17%; left: auto; align-items: flex-start; justify-content: flex-start; }
+  #ls { left: 26%; top: 30.7%; }
+  #rs { left: 64.3%; top: 53.8%; }
+  .ring { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+  .knob { width: 78%; height: 78%; position: absolute; left: 11%; top: 11%; object-fit: contain; pointer-events: none; will-change: transform; }
+  .dpad { left: 39.2%; top: 53.4%; width: 17.5%; height: 26%; }
+  .dpad button { position: absolute; background: transparent; }
+  .dpad .n { left: 32%; top: 0; width: 36%; height: 34%; }
+  .dpad .s { left: 32%; bottom: 0; width: 36%; height: 34%; }
+  .dpad .w { left: 0; top: 32%; width: 34%; height: 36%; }
+  .dpad .e { right: 0; top: 32%; width: 34%; height: 36%; }
+  .dpad button.on { background: rgba(255,255,255,.18); border-radius: 12px; }
+  .view { left: 40.5%; top: 32.2%; width: 5.2%; height: 4.8%; }
+  .menu { left: 57.5%; top: 32.2%; width: 5.2%; height: 4.8%; }
+  .share { left: 49%; top: 39.5%; width: 4.6%; height: 4.2%; pointer-events: none; }
+  .y { left: 76.2%; top: 20.5%; width: 9.5%; height: 9.5%; }
+  .x { left: 69.7%; top: 30.2%; width: 9.5%; height: 9.5%; }
+  .b { left: 82.5%; top: 30.1%; width: 9.5%; height: 9.5%; }
+  .a { left: 76.2%; top: 39.4%; width: 9.5%; height: 9.5%; }
+  #status {
+    position: absolute; left: 50%; bottom: 3px; transform: translateX(-50%); z-index: 8; pointer-events: none;
+    font-size: 9px; font-weight: 650; letter-spacing: .1em; text-transform: uppercase;
+    color: #34c759;
+  }
+  #turn { display: none; }
+</style>
+</head><body>
+<div id="turn">Turn your iPhone sideways for the best layout</div>
+<div class="scene">
+  <div class="extras">
+    <button id="tilt" class="chip" type="button" title="Tilt"><span class="material-symbols-outlined">screen_rotation</span></button>
+    <button id="mic" class="chip" type="button" title="Mic"><span class="material-symbols-outlined">mic</span></button>
+    <button id="pcmic" class="chip" type="button" title="PC audio"><span class="material-symbols-outlined">headphones</span></button>
+  </div>
+  <div class="pad">
+    <img class="shell" src="/parts/shell.png?v=29" alt="">
+    <button class="grip lt" data-bit="256"><img src="/parts/lt.png?v=29" alt=""></button>
+    <button class="grip lb" data-bit="512"><img src="/parts/lb.png?v=29" alt=""></button>
+    <button class="grip rt" data-bit="2048"><img src="/parts/rt.png?v=29" alt=""></button>
+    <button class="grip rb" data-bit="1024"><img src="/parts/rb.png?v=29" alt=""></button>
+    <div class="stick" id="ls"><img class="ring" src="/parts/ring.png?v=29" alt=""><img class="knob" src="/parts/stick_cap.png?v=29" alt=""></div>
+    <div class="stick" id="rs"><img class="ring" src="/parts/ring.png?v=29" alt=""><img class="knob" src="/parts/stick_cap.png?v=29" alt=""></div>
+    <div class="piece dpad">
+      <img src="/parts/dpad.png?v=29" alt="">
+      <button class="n" data-bit="16"></button>
+      <button class="w" data-bit="64"></button>
+      <button class="e" data-bit="32"></button>
+      <button class="s" data-bit="128"></button>
+    </div>
+    <button class="piece view" data-bit="4096"><img src="/parts/view_btn.png?v=29" alt=""></button>
+    <button class="piece menu" data-bit="8192"><img src="/parts/menu_btn.png?v=29" alt=""></button>
+    <img class="piece share" src="/parts/share.png?v=29" alt="">
+    <button class="piece y" data-bit="8"><img src="/parts/btn_y.png?v=29" alt=""></button>
+    <button class="piece x" data-bit="4"><img src="/parts/btn_x.png?v=29" alt=""></button>
+    <button class="piece b" data-bit="2"><img src="/parts/btn_b.png?v=29" alt=""></button>
+    <button class="piece a" data-bit="1"><img src="/parts/btn_a.png?v=29" alt=""></button>
+  </div>
+  <span id="status">Connecting…</span>
+  <audio id="keep" playsinline webkit-playsinline loop></audio>
+</div>
+<script>
+
+const bits = new Set();
+const axes = { lx: 0, ly: 0, rx: 0, ry: 0 };
+let tiltOn = false, phoneMic = false, pcMic = false, invertLook = false, lookSens = 1.15, moveSens = 1, gamma = 0, beta = 0, audioReady = false;
+const queued = [];
+const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+ws.binaryType = 'arraybuffer';
+const status = document.getElementById('status');
+const ctx = new (window.AudioContext || window.webkitAudioContext)();
+let micNode, micStream, micGain, wantMic = false, micFifo = new Int16Array(0);
+let pcBuf = new Float32Array(0), pcProc = null, pcAlive = null, heardPc = false;
+const keep = document.getElementById('keep');
+function silentWav() {
+  const rate = 22050, n = 2205;
+  const bytes = new Uint8Array(44 + n * 2);
+  const v = new DataView(bytes.buffer);
+  const txt = (o, s) => { for (let i = 0; i < s.length; i++) bytes[o + i] = s.charCodeAt(i); };
+  txt(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); txt(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); txt(36, 'data');
+  v.setUint32(40, n * 2, true);
+  return URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
+}
+keep.src = silentWav();
+keep.loop = true;
+keep.volume = 0.02;
+function unlockAudio() {
+  try { keep.muted = false; keep.play(); } catch (e) {}
+  const go = () => {
+    audioReady = true;
+    startPcPump();
+    while (queued.length > 4) queued.shift();
+    while (queued.length) playPcm(queued.shift());
+    if (wantMic && !micStream) startPhoneMic();
+  };
+  if (ctx.state === 'suspended') ctx.resume().then(go).catch(go);
+  else go();
+}
+function startPcPump() {
+  if (pcProc || ctx.state === 'suspended') return;
+  pcProc = ctx.createScriptProcessor(1024, 1, 2);
+  const osc = ctx.createOscillator();
+  const hush = ctx.createGain();
+  hush.gain.value = 0.0001;
+  osc.connect(hush);
+  hush.connect(pcProc);
+  pcProc.connect(ctx.destination);
+  try { osc.start(); pcAlive = osc; } catch (e) {}
+  pcProc.onaudioprocess = (e) => {
+    const L = e.outputBuffer.getChannelData(0);
+    const R = e.outputBuffer.getChannelData(1);
+    const outRate = ctx.sampleRate, inRate = 48000, need = L.length;
+    const take = Math.min(pcBuf.length, Math.ceil(need * inRate / outRate) + 2);
+    for (let i = 0; i < need; i++) {
+      const src = i * inRate / outRate;
+      const i0 = Math.min(pcBuf.length - 1, Math.floor(src));
+      const i1 = Math.min(pcBuf.length - 1, i0 + 1);
+      const t = src - i0;
+      const s = i0 < 0 || pcBuf.length === 0 ? 0 : pcBuf[i0] * (1 - t) + pcBuf[i1] * t;
+      L[i] = s; R[i] = s;
+    }
+    if (take > 0) pcBuf = pcBuf.subarray(Math.min(pcBuf.length, Math.floor(need * inRate / outRate)));
+  };
+}
+function playPcm(raw) {
+  if (!raw || raw.byteLength < 3) return;
+  try {
+    const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw) : new Uint8Array(raw);
+    if (bytes.length < 3 || bytes[0] !== 2) return;
+    pcMic = true;
+    document.getElementById('pcmic').classList.add('on');
+    if (ctx.state === 'suspended') { if (queued.length < 4) queued.push(bytes.buffer); else { queued.shift(); queued.push(bytes.buffer); } unlockAudio(); return; }
+    startPcPump();
+    const body = bytes.subarray(1);
+    const even = body.length - (body.length % 2);
+    if (even < 2) return;
+    const aligned = new Uint8Array(even);
+    aligned.set(body.subarray(0, even));
+    const pcm = new Int16Array(aligned.buffer);
+    const add = new Float32Array(pcBuf.length + pcm.length);
+    add.set(pcBuf);
+    const amp = 2.6;
+    for (let i = 0; i < pcm.length; i++) {
+      let s = pcm[i] / 32768 * amp;
+      if (s > 1) s = 1; else if (s < -1) s = -1;
+      add[pcBuf.length + i] = s;
+    }
+    const maxKeep = 2880;
+    pcBuf = add.length > maxKeep ? add.subarray(add.length - maxKeep) : add;
+    if (!heardPc) { heardPc = true; status.textContent = 'PC sound'; }
+  } catch (e) {}
+}
+function stopPhoneMic() {
+  wantMic = false;
+  micNode && micNode.disconnect();
+  micGain && micGain.disconnect();
+  micStream && micStream.getTracks().forEach((t) => t.stop());
+  micNode = null; micGain = null; micStream = null;
+  micFifo = new Int16Array(0);
+}
+async function openMicStream() {
+  const tries = [
+    { echoCancellation: false, autoGainControl: false, noiseSuppression: false, channelCount: 1 },
+    { autoGainControl: false, channelCount: 1 },
+    true
+  ];
+  let last;
+  for (const audio of tries) {
+    try { return await navigator.mediaDevices.getUserMedia({ audio }); } catch (err) { last = err; }
+  }
+  throw last;
+}
+async function startPhoneMic() {
+  wantMic = true;
+  if (micStream) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    status.textContent = window.isSecureContext
+      ? 'Mic unavailable on this browser'
+      : 'Rescan the QR (it must show a lock). Then tap Mic and Allow';
+    return;
+  }
+  try {
+    if (ctx.state === 'suspended') await ctx.resume();
+    micStream = await openMicStream();
+    const source = ctx.createMediaStreamSource(micStream);
+    micNode = ctx.createScriptProcessor(1024, 1, 1);
+    micGain = ctx.createGain();
+    micGain.gain.value = 0;
+    source.connect(micNode);
+    micNode.connect(micGain);
+    micGain.connect(ctx.destination);
+    micNode.onaudioprocess = (e) => {
+      if (!phoneMic || ws.readyState !== 1) return;
+      const input = e.inputBuffer.getChannelData(0);
+      const from = ctx.sampleRate, to = 48000;
+      const count = Math.max(1, Math.round(input.length * to / from));
+      const pcm = new Int16Array(count);
+      const amp = 1.6;
+      for (let i = 0; i < count; i++) {
+        const src = i * from / to;
+        const i0 = Math.min(input.length - 1, Math.floor(src));
+        const i1 = Math.min(input.length - 1, i0 + 1);
+        const t = src - i0;
+        let s = (input[i0] * (1 - t) + input[i1] * t) * amp;
+        if (s > 1) s = 1; else if (s < -1) s = -1;
+        pcm[i] = s < 0 ? (s * 32768) : (s * 32767);
+      }
+      const merged = new Int16Array(micFifo.length + pcm.length);
+      merged.set(micFifo);
+      merged.set(pcm, micFifo.length);
+      micFifo = merged;
+      const frame = 960;
+      while (micFifo.length >= frame) {
+        const slice = micFifo.subarray(0, frame);
+        micFifo = micFifo.subarray(frame);
+        const packet = new Uint8Array(slice.byteLength + 1);
+        packet[0] = 1;
+        packet.set(new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength), 1);
+        ws.send(packet);
+      }
+    };
+  } catch (err) {
+    micStream = null;
+    status.textContent = 'Tap Mic and Allow';
+  }
+}
+ws.onopen = () => status.textContent = 'Connected';
+ws.onclose = () => status.textContent = 'Disconnected';
+ws.onmessage = (ev) => {
+  if (typeof ev.data === 'string') {
+    const msg = JSON.parse(ev.data);
+    if (msg.op === 'cfg') {
+      pcMic = !!msg.pcMic;
+      phoneMic = !!msg.phoneMic;
+      invertLook = !!msg.invertLook;
+      if (msg.lookSens) lookSens = Number(msg.lookSens);
+      if (msg.moveSens) moveSens = Number(msg.moveSens);
+      document.getElementById('pcmic').classList.toggle('on', pcMic);
+      document.getElementById('mic').classList.toggle('on', phoneMic);
+      if (pcMic) unlockAudio();
+      if (phoneMic) { wantMic = true; startPhoneMic(); } else stopPhoneMic();
+    }
+    return;
+  }
+  unlockAudio();
+  const raw = ev.data instanceof ArrayBuffer ? ev.data : (ev.data instanceof Blob ? null : ev.data);
+  if (ev.data instanceof Blob) { ev.data.arrayBuffer().then((buf) => { if (!audioReady) { if (queued.length < 4) queued.push(buf); else { queued.shift(); queued.push(buf); } return; } playPcm(buf); }); return; }
+  if (!raw) return;
+  if (!audioReady || ctx.state === 'suspended') { if (queued.length < 4) queued.push(raw); else { queued.shift(); queued.push(raw); } return; }
+  playPcm(raw);
+};
+function shape(x, y, dead, exp) {
+  const mag = Math.hypot(x, y);
+  if (mag < dead || mag === 0) return { x: 0, y: 0 };
+  const n = Math.min(1, (mag - dead) / (1 - dead));
+  const g = Math.pow(n, exp);
+  const s = g / mag;
+  return { x: x * s, y: y * s };
+}
+let lxF = 0, lyF = 0, rxF = 0, ryF = 0;
+function sendPad() {
+  if (ws.readyState !== 1) return;
+  let b = 0; bits.forEach((bit) => b |= bit);
+  let move = shape(axes.lx, axes.ly, 0.08, 1.08);
+  const look = shape(axes.rx, axes.ry, 0.06, 1.15);
+  if (tiltOn) { move.x = Math.max(-1, Math.min(1, move.x + gamma / 28)); move.y = Math.max(-1, Math.min(1, move.y - (beta - 20) / 28)); }
+  lxF = Math.max(-1, Math.min(1, move.x * moveSens));
+  lyF = Math.max(-1, Math.min(1, move.y * moveSens));
+  rxF = Math.max(-1, Math.min(1, look.x * lookSens));
+  ryF = Math.max(-1, Math.min(1, (invertLook ? -look.y : look.y) * lookSens));
+  ws.send(JSON.stringify({ op: 'pad', b, lx: lxF, ly: lyF, rx: rxF, ry: ryF, lt: bits.has(256) ? 1 : 0, rt: bits.has(2048) ? 1 : 0 }));
+}
+setInterval(sendPad, 8);
+function sendCfg() { if (ws.readyState === 1) ws.send(JSON.stringify({ op: 'cfg', phoneMic, pcMic })); }
+document.getElementById('tilt').onclick = async () => {
+  tiltOn = !tiltOn; document.getElementById('tilt').classList.toggle('on', tiltOn);
+  if (tiltOn && typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) {
+    try { await DeviceOrientationEvent.requestPermission(); } catch (e) {}
+  }
+};
+window.addEventListener('deviceorientation', (e) => { gamma = e.gamma || 0; beta = e.beta || 0; });
+document.getElementById('mic').onclick = async () => {
+  phoneMic = !phoneMic; document.getElementById('mic').classList.toggle('on', phoneMic); sendCfg();
+  if (!phoneMic) { stopPhoneMic(); return; }
+  await startPhoneMic();
+};
+document.getElementById('pcmic').onclick = () => {
+  pcMic = !pcMic;
+  document.getElementById('pcmic').classList.toggle('on', pcMic);
+  if (pcMic) unlockAudio();
+  sendCfg();
+};
+document.querySelectorAll('button[data-bit]').forEach((btn) => {
+  const bit = Number(btn.dataset.bit);
+  const down = (e) => { e.preventDefault(); btn.setPointerCapture(e.pointerId); bits.add(bit); btn.classList.add('on'); };
+  const up = (e) => { e.preventDefault(); bits.delete(bit); btn.classList.remove('on'); };
+  btn.addEventListener('pointerdown', down);
+  btn.addEventListener('pointerup', up);
+  btn.addEventListener('pointercancel', up);
+  btn.addEventListener('lostpointercapture', up);
+});
+document.addEventListener('contextmenu', (e) => e.preventDefault());
+document.addEventListener('selectstart', (e) => e.preventDefault());
+['gesturestart','gesturechange','gestureend'].forEach((t) => document.addEventListener(t, (e) => e.preventDefault()));
+document.addEventListener('dblclick', (e) => e.preventDefault());
+let lastTapEnd = 0;
+document.addEventListener('touchend', (e) => {
+  const now = Date.now();
+  if (now - lastTapEnd < 400) e.preventDefault();
+  lastTapEnd = now;
+}, { passive: false });
+document.addEventListener('touchmove', (e) => {
+  if (e.touches && e.touches.length > 1) e.preventDefault();
+}, { passive: false });
+const viewportMeta = document.querySelector('meta[name="viewport"]');
+const viewportBase = 'width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover';
+function lockScale() {
+  if (!viewportMeta || !window.visualViewport || window.visualViewport.scale === 1) return;
+  viewportMeta.setAttribute('content', 'width=device-width, initial-scale=1.01, maximum-scale=1, user-scalable=no, viewport-fit=cover');
+  setTimeout(() => viewportMeta.setAttribute('content', viewportBase), 40);
+}
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', lockScale);
+  window.visualViewport.addEventListener('scroll', lockScale);
+}
+function goFull() {
+  const el = document.documentElement;
+  if (document.fullscreenElement || document.webkitFullscreenElement) return;
+  const req = el.requestFullscreen || el.webkitRequestFullscreen;
+  if (req) req.call(el).catch(() => {});
+}
+let didFull = false;
+document.addEventListener('pointerdown', () => {
+  unlockAudio();
+  if (!didFull) { didFull = true; goFull(); }
+  if (phoneMic || wantMic) startPhoneMic();
+});
+function bindStick(id, xk, yk, invertY, reach, clickBit) {
+  const el = document.getElementById(id), knob = el.querySelector('.knob');
+  let origin = null, lastTap = 0, clicked = false;
+  const move = (e) => {
+    if (!origin) return;
+    const radius = el.getBoundingClientRect().width * reach;
+    let dx = e.clientX - origin.x, dy = e.clientY - origin.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    if (dist > radius) { dx *= radius / dist; dy *= radius / dist; }
+    knob.style.transform = 'translate(' + dx + 'px,' + dy + 'px)';
+    axes[xk] = dx / radius;
+    axes[yk] = (invertY ? -dy : dy) / radius;
+  };
+  const end = () => {
+    origin = null;
+    knob.style.transform = '';
+    axes[xk] = 0; axes[yk] = 0;
+    if (xk === 'lx') { lxF = 0; lyF = 0; }
+    else { rxF = 0; ryF = 0; }
+  };
+  el.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    const now = Date.now();
+    if (clickBit && now - lastTap < 280) {
+      clicked = !clicked;
+      el.classList.toggle('clicked', clicked);
+      if (clicked) bits.add(clickBit); else bits.delete(clickBit);
+    }
+    lastTap = now;
+    origin = { x: e.clientX, y: e.clientY };
+    el.setPointerCapture(e.pointerId);
+    axes[xk] = 0; axes[yk] = 0;
+  });
+  el.addEventListener('pointermove', (e) => { if (el.hasPointerCapture(e.pointerId)) move(e); });
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+  el.addEventListener('lostpointercapture', end);
+}
+bindStick('ls', 'lx', 'ly', true, 0.40, 16384);
+bindStick('rs', 'rx', 'ry', false, 0.38, 32768);
+</script>
+</body></html>
+''';

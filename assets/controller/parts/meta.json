@@ -1,0 +1,473 @@
+{
+  "sheet": [
+    1536,
+    1024
+  ],
+  "parts": {
+    "shell": {
+      "file": "assets/controller/parts/shell.png",
+      "box": [
+        28,
+        22,
+        863,
+        558
+      ],
+      "size": [
+        836,
+        537
+      ],
+      "cx": 0.29,
+      "cy": 0.2832
+    },
+    "btn_y": {
+      "file": "assets/controller/parts/btn_y.png",
+      "box": [
+        1000,
+        300,
+        1098,
+        397
+      ],
+      "size": [
+        99,
+        98
+      ],
+      "cx": 0.6829,
+      "cy": 0.3403
+    },
+    "btn_x": {
+      "file": "assets/controller/parts/btn_x.png",
+      "box": [
+        892,
+        358,
+        989,
+        455
+      ],
+      "size": [
+        98,
+        98
+      ],
+      "cx": 0.6123,
+      "cy": 0.397
+    },
+    "btn_b": {
+      "file": "assets/controller/parts/btn_b.png",
+      "box": [
+        1112,
+        352,
+        1208,
+        450
+      ],
+      "size": [
+        97,
+        99
+      ],
+      "cx": 0.7552,
+      "cy": 0.3916
+    },
+    "guide": {
+      "file": "assets/controller/parts/guide.png",
+      "box": [
+        1330,
+        322,
+        1431,
+        422
+      ],
+      "size": [
+        102,
+        101
+      ],
+      "cx": 0.8988,
+      "cy": 0.3633
+    },
+    "lt": {
+      "file": "assets/controller/parts/lt.png",
+      "box": [
+        842,
+        26,
+        1082,
+        143
+      ],
+      "size": [
+        241,
+        118
+      ],
+      "cx": 0.6263,
+      "cy": 0.0825
+    },
+    "rt": {
+      "file": "assets/controller/parts/rt.png",
+      "box": [
+        1124,
+        26,
+        1365,
+        143
+      ],
+      "size": [
+        242,
+        118
+      ],
+      "cx": 0.8102,
+      "cy": 0.0825
+    },
+    "lb": {
+      "file": "assets/controller/parts/lb.png",
+      "box": [
+        876,
+        168,
+        1080,
+        248
+      ],
+      "size": [
+        205,
+        81
+      ],
+      "cx": 0.6367,
+      "cy": 0.2031
+    },
+    "rb": {
+      "file": "assets/controller/parts/rb.png",
+      "box": [
+        1138,
+        168,
+        1337,
+        249
+      ],
+      "size": [
+        200,
+        82
+      ],
+      "cx": 0.8057,
+      "cy": 0.2036
+    },
+    "stick_l": {
+      "file": "assets/controller/parts/stick_l.png",
+      "box": [
+        88,
+        768,
+        231,
+        910
+      ],
+      "size": [
+        144,
+        143
+      ],
+      "cx": 0.1038,
+      "cy": 0.8193
+    },
+    "stick_r": {
+      "file": "assets/controller/parts/stick_r.png",
+      "box": [
+        78,
+        576,
+        251,
+        746
+      ],
+      "size": [
+        174,
+        171
+      ],
+      "cx": 0.1071,
+      "cy": 0.6455
+    },
+    "dpad": {
+      "file": "assets/controller/parts/dpad.png",
+      "box": [
+        616,
+        580,
+        816,
+        770
+      ],
+      "size": [
+        201,
+        191
+      ],
+      "cx": 0.4661,
+      "cy": 0.6592
+    },
+    "view": {
+      "file": "assets/controller/parts/view.png",
+      "box": [
+        1346,
+        452,
+        1424,
+        521
+      ],
+      "size": [
+        79,
+        70
+      ],
+      "cx": 0.9017,
+      "cy": 0.4751
+    },
+    "menu": {
+      "file": "assets/controller/parts/menu.png",
+      "box": [
+        1226,
+        454,
+        1302,
+        523
+      ],
+      "size": [
+        77,
+        70
+      ],
+      "cx": 0.8229,
+      "cy": 0.4771
+    },
+    "share": {
+      "file": "assets/controller/parts/share.png",
+      "box": [
+        1286,
+        534,
+        1361,
+        599
+      ],
+      "size": [
+        76,
+        66
+      ],
+      "cx": 0.8617,
+      "cy": 0.5532
+    },
+    "extra_0": {
+      "file": "assets/controller/parts/extra_0.png",
+      "box": [
+        1170,
+        636,
+        1289,
+        899
+      ],
+      "size": [
+        120,
+        264
+      ],
+      "cx": 0.8005,
+      "cy": 0.7495
+    },
+    "extra_1": {
+      "file": "assets/controller/parts/extra_1.png",
+      "box": [
+        312,
+        576,
+        487,
+        747
+      ],
+      "size": [
+        176,
+        172
+      ],
+      "cx": 0.2601,
+      "cy": 0.646
+    },
+    "extra_2": {
+      "file": "assets/controller/parts/extra_2.png",
+      "box": [
+        1368,
+        634,
+        1497,
+        899
+      ],
+      "size": [
+        130,
+        266
+      ],
+      "cx": 0.9326,
+      "cy": 0.7485
+    },
+    "extra_3": {
+      "file": "assets/controller/parts/extra_3.png",
+      "box": [
+        260,
+        926,
+        675,
+        1014
+      ],
+      "size": [
+        416,
+        89
+      ],
+      "cx": 0.3044,
+      "cy": 0.9473
+    },
+    "extra_4": {
+      "file": "assets/controller/parts/extra_4.png",
+      "box": [
+        880,
+        928,
+        1293,
+        1015
+      ],
+      "size": [
+        414,
+        88
+      ],
+      "cx": 0.7074,
+      "cy": 0.9487
+    },
+    "extra_5": {
+      "file": "assets/controller/parts/extra_5.png",
+      "box": [
+        412,
+        772,
+        563,
+        910
+      ],
+      "size": [
+        152,
+        139
+      ],
+      "cx": 0.3174,
+      "cy": 0.8213
+    },
+    "extra_6": {
+      "file": "assets/controller/parts/extra_6.png",
+      "box": [
+        1004,
+        424,
+        1101,
+        522
+      ],
+      "size": [
+        98,
+        99
+      ],
+      "cx": 0.6852,
+      "cy": 0.4619
+    },
+    "extra_7": {
+      "file": "assets/controller/parts/extra_7.png",
+      "box": [
+        266,
+        776,
+        397,
+        905
+      ],
+      "size": [
+        132,
+        130
+      ],
+      "cx": 0.2158,
+      "cy": 0.8208
+    },
+    "extra_8": {
+      "file": "assets/controller/parts/extra_8.png",
+      "box": [
+        1236,
+        748,
+        1303,
+        877
+      ],
+      "size": [
+        68,
+        130
+      ],
+      "cx": 0.8265,
+      "cy": 0.7935
+    },
+    "extra_9": {
+      "file": "assets/controller/parts/extra_9.png",
+      "box": [
+        872,
+        698,
+        975,
+        790
+      ],
+      "size": [
+        104,
+        93
+      ],
+      "cx": 0.6012,
+      "cy": 0.7266
+    },
+    "extra_10": {
+      "file": "assets/controller/parts/extra_10.png",
+      "box": [
+        880,
+        810,
+        967,
+        905
+      ],
+      "size": [
+        88,
+        96
+      ],
+      "cx": 0.6012,
+      "cy": 0.8374
+    },
+    "extra_11": {
+      "file": "assets/controller/parts/extra_11.png",
+      "box": [
+        1016,
+        820,
+        1083,
+        892
+      ],
+      "size": [
+        68,
+        73
+      ],
+      "cx": 0.6833,
+      "cy": 0.8359
+    },
+    "extra_12": {
+      "file": "assets/controller/parts/extra_12.png",
+      "box": [
+        870,
+        614,
+        981,
+        641
+      ],
+      "size": [
+        112,
+        28
+      ],
+      "cx": 0.6025,
+      "cy": 0.6128
+    },
+    "extra_13": {
+      "file": "assets/controller/parts/extra_13.png",
+      "box": [
+        1022,
+        606,
+        1091,
+        652
+      ],
+      "size": [
+        70,
+        47
+      ],
+      "cx": 0.6878,
+      "cy": 0.6143
+    },
+    "extra_14": {
+      "file": "assets/controller/parts/extra_14.png",
+      "box": [
+        1020,
+        756,
+        1082,
+        798
+      ],
+      "size": [
+        63,
+        43
+      ],
+      "cx": 0.6842,
+      "cy": 0.7588
+    },
+    "extra_15": {
+      "file": "assets/controller/parts/extra_15.png",
+      "box": [
+        1020,
+        698,
+        1083,
+        735
+      ],
+      "size": [
+        64,
+        38
+      ],
+      "cx": 0.6846,
+      "cy": 0.6997
+    }
+  }
+}
