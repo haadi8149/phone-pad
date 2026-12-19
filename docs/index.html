@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Phone Pad - Use Your Phone as an Xbox Controller on Windows</title>
+  <meta name="description" content="Phone Pad turns your phone into a wireless Xbox 360 controller for PC games on Windows. Scan a QR code on the same Wi-Fi and play. No App Store install. Free and open source.">
+  <meta name="keywords" content="Phone Pad, phone as Xbox controller, phone gamepad for PC, use phone as controller, Xbox 360 controller emulator, virtual gamepad Windows, ViGEm, phone mic for PC, PC audio to phone, Flutter">
+  <meta name="author" content="haadi8149">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#07080c">
+  <link rel="canonical" href="https://haadi8149.github.io/phone-pad/">
+  <link rel="icon" type="image/png" href="https://raw.githubusercontent.com/haadi8149/phone-pad/main/assets/icon/app_icon.png">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Phone Pad">
+  <meta property="og:title" content="Phone Pad - Use Your Phone as an Xbox Controller on Windows">
+  <meta property="og:description" content="Turn your phone into a wireless Xbox 360 controller for PC games. Scan the QR code on the same Wi-Fi and play. Free and open source.">
+  <meta property="og:url" content="https://haadi8149.github.io/phone-pad/">
+  <meta property="og:image" content="https://raw.githubusercontent.com/haadi8149/phone-pad/main/assets/controller/xbox_photo.png">
+  <meta property="og:image:alt" content="Phone Pad virtual Xbox controller">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Phone Pad - Use Your Phone as an Xbox Controller on Windows">
+  <meta name="twitter:description" content="Turn your phone into a wireless Xbox 360 controller for PC games. Scan the QR code on the same Wi-Fi and play.">
+  <meta name="twitter:image" content="https://raw.githubusercontent.com/haadi8149/phone-pad/main/assets/controller/xbox_photo.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Phone Pad",
+    "description": "Use your phone as a wireless Xbox 360 controller for PC games on Windows. The phone opens a web pad on the same Wi-Fi. No App Store install.",
+    "url": "https://haadi8149.github.io/phone-pad/",
+    "image": "https://raw.githubusercontent.com/haadi8149/phone-pad/main/assets/controller/xbox_photo.png",
+    "softwareVersion": "1.0.1",
+    "operatingSystem": "Windows 10, Windows 11",
+    "applicationCategory": "UtilitiesApplication",
+    "downloadUrl": "https://github.com/haadi8149/phone-pad/releases/latest",
+    "codeRepository": "https://github.com/haadi8149/phone-pad",
+    "license": "https://github.com/haadi8149/phone-pad/blob/main/LICENSE",
+    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+    "author": { "@type": "Person", "name": "haadi8149", "url": "https://github.com/haadi8149" }
+  }
+  </script>
+  <style>
+    :root { --bg:#07080c; --ink:#f5f5f7; --muted:#a1a1a6; --card:#14161c; --line:#2a2e38; --ok:#30d158; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--ink); font-family:"Segoe UI",system-ui,sans-serif; line-height:1.6; }
+    a { color:var(--ink); }
+    .wrap { max-width:900px; margin:0 auto; padding:0 20px; }
+    header { padding:22px 0; border-bottom:1px solid var(--line); }
+    header .wrap { display:flex; align-items:center; gap:12px; }
+    header img { width:40px; height:40px; border-radius:10px; }
+    header strong { font-size:18px; }
+    main { padding:40px 0 60px; }
+    h1 { font-size:clamp(30px,5vw,44px); line-height:1.15; margin:0 0 14px; letter-spacing:-0.5px; }
+    h2 { font-size:24px; margin:44px 0 12px; letter-spacing:-0.3px; }
+    p.lead { color:var(--muted); font-size:18px; margin:0 0 26px; }
+    .btns { display:flex; flex-wrap:wrap; gap:12px; margin-bottom:28px; }
+    .btn { display:inline-block; padding:12px 20px; border-radius:12px; font-weight:700; text-decoration:none; }
+    .btn.primary { background:var(--ink); color:#111; }
+    .btn.secondary { border:1px solid var(--line); background:var(--card); }
+    .shot { width:100%; max-width:620px; display:block; margin:8px auto 0; border-radius:18px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:14px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px 18px; }
+    .card h3 { margin:0 0 6px; font-size:16px; }
+    .card p { margin:0; color:var(--muted); font-size:14px; }
+    ol, ul { padding-left:22px; }
+    li { margin:6px 0; }
+    .muted { color:var(--muted); }
+    code { background:var(--card); border:1px solid var(--line); border-radius:6px; padding:1px 6px; font-size:14px; }
+    pre { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px 16px; overflow:auto; }
+    details { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 16px; margin:8px 0; }
+    summary { cursor:pointer; font-weight:600; }
+    details p { margin:8px 0 0; color:var(--muted); }
+    footer { border-top:1px solid var(--line); padding:24px 0 40px; color:var(--muted); font-size:14px; }
+    footer a { color:var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <img src="https://raw.githubusercontent.com/haadi8149/phone-pad/main/assets/icon/app_icon.png" alt="Phone Pad app icon" width="40" height="40">
+      <strong>Phone Pad</strong>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <h1>Use your phone as an Xbox controller on Windows</h1>
+    <p class="lead">Phone Pad runs on your Windows PC and opens a web pad on your phone over the same Wi-Fi. Scan the QR code and play. No App Store install. No extra hardware.</p>
+    <div class="btns">
+      <a class="btn primary" href="https://github.com/haadi8149/phone-pad/releases/latest">Download for Windows</a>
+      <a class="btn secondary" href="https://github.com/haadi8149/phone-pad">View source on GitHub</a>
+    </div>
+
+    <img class="shot" src="https://raw.githubusercontent.com/haadi8149/phone-pad/main/assets/controller/xbox_photo.png" alt="Phone Pad virtual Xbox 360 controller">
+
+    <h2>What is Phone Pad?</h2>
+    <p>Phone Pad turns your phone into a wireless Xbox 360 controller for PC games. The Windows app makes a virtual controller with ViGEm, so games see a normal Xbox pad. Your phone opens a web page on the same Wi-Fi, so it works on iPhone and Android with Safari or Chrome.</p>
+    <p>It can also send PC game audio to your phone and the phone microphone to your PC. That lets you use your phone as the whole game pad and headset.</p>
+
+    <h2>Features</h2>
+    <div class="grid">
+      <div class="card"><h3>Virtual Xbox 360 controller</h3><p>Sticks, D-pad, A/B/X/Y, bumpers, triggers, View, Menu, and Xbox buttons over ViGEm.</p></div>
+      <div class="card"><h3>Phone web pad</h3><p>Same Wi-Fi. Scan the QR code or type the PC address. No App Store or Play Store install.</p></div>
+      <div class="card"><h3>Audio to the phone</h3><p>Send PC game sound to your phone. Keep your Windows speakers, or use phone only.</p></div>
+      <div class="card"><h3>Phone mic to the PC</h3><p>Tap Mic on the pad, then allow the browser to use the phone microphone.</p></div>
+      <div class="card"><h3>Driver setup page</h3><p>Install the Virtual Xbox driver and virtual audio cable, or skip and add them later in Settings.</p></div>
+      <div class="card"><h3>Gyro recenter</h3><p>Tap Recenter on the pad, or use Settings then Controller then Recenter gyro.</p></div>
+    </div>
+
+    <h2>How to install</h2>
+    <ol>
+      <li>Download <strong>PhonePad-Setup.exe</strong> from the <a href="https://github.com/haadi8149/phone-pad/releases/latest">Releases page</a>.</li>
+      <li>Run the installer. It installs Phone Pad and adds a Start Menu shortcut. Drivers are not installed until you choose them in the app.</li>
+      <li>On the driver page, install <strong>Virtual Xbox controller</strong> and <strong>Virtual audio cable</strong>, or tap Later and add them in Settings.</li>
+      <li>Connect your phone to the same Wi-Fi as the PC and scan the QR code with Safari or Chrome.</li>
+      <li>Tap <strong>Mic</strong> on the pad, then Allow, if you want the phone microphone on this PC.</li>
+    </ol>
+    <p class="muted">For Discord, WhatsApp, and Voice Recorder, pick <strong>CABLE Output</strong> as the recording device after setup.</p>
+
+    <h2>Requirements</h2>
+    <ul>
+      <li>Windows 10 or Windows 11, 64-bit</li>
+      <li>A phone on the same Wi-Fi as the PC, with Safari or Chrome</li>
+      <li>Virtual Xbox driver (ViGEmBus) for the controller</li>
+      <li>Virtual audio cable (VB-Cable) for audio to and from the phone</li>
+    </ul>
+
+    <h2>Build from source</h2>
+    <p>Phone Pad is written in Flutter and Dart. You need Flutter 3.38 or newer and Visual Studio with the Windows desktop C++ workload.</p>
+    <pre><code>flutter pub get
+flutter build windows --release</code></pre>
+    <p>The app is in <code>build/windows/x64/runner/Release/</code>.</p>
+
+    <h2>FAQ</h2>
+    <details><summary>Is Phone Pad free?</summary><p>Yes. It is open source under the MIT license.</p></details>
+    <details><summary>Does my phone need an app?</summary><p>No. The pad is a web page served by the PC on your local Wi-Fi. Open it with Safari or Chrome.</p></details>
+    <details><summary>Does it work with any game?</summary><p>It works with games that support an Xbox 360 controller on Windows, because the game sees a normal Xbox pad.</p></details>
+    <details><summary>Why do I need to install drivers?</summary><p>Windows needs the ViGEm driver to create a virtual Xbox controller. The virtual audio cable lets audio move between the PC and the phone. You can skip them at first and add them later in Settings.</p></details>
+    <details><summary>Can I use the phone microphone in Discord or a game?</summary><p>Yes. Install the virtual audio cable, pick CABLE Output as the recording device, then tap Mic on the pad and allow microphone access.</p></details>
+    <details><summary>Does the phone need to be on the same Wi-Fi?</summary><p>Yes. The phone and the PC must be on the same local network.</p></details>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <p>Phone Pad is free and open source under the MIT license.</p>
+      <p><a href="https://github.com/haadi8149/phone-pad">GitHub repository</a> &middot; <a href="https://github.com/haadi8149/phone-pad/releases/latest">Download</a> &middot; <a href="https://github.com/haadi8149/phone-pad/issues">Report an issue</a></p>
+    </div>
+  </footer>
+</body>
+</html>

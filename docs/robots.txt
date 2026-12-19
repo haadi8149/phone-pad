@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://haadi8149.github.io/phone-pad/sitemap.xml
