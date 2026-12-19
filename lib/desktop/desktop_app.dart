@@ -123,9 +123,8 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
       unawaited(_openSession());
     } else {
       _driverWatch?.cancel();
-      _driverWatch = Timer.periodic(const Duration(seconds: 3), (_) async {
+      _driverWatch = Timer.periodic(const Duration(seconds: 5), (_) async {
         if (!mounted || _step == 2 || _driversBusy) return;
-        await DriverSetup.startInstalledDrivers();
         await _refreshDrivers();
         if (_xboxReady && _cableReady) {
           _driverWatch?.cancel();
@@ -819,7 +818,12 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
           const Spacer(),
           if (!welcome && missing)
             TextButton(
-              onPressed: _driversBusy ? null : _openSession,
+              onPressed: _driversBusy
+                  ? null
+                  : () {
+                      setState(() => _step = 2);
+                      unawaited(_openSession());
+                    },
               child: Text('Later', style: TextStyle(color: p.secondary, fontSize: 15, fontWeight: FontWeight.w500)),
             ),
           if (!welcome && missing) const SizedBox(width: 8),
@@ -1336,12 +1340,8 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
   Future<void> _openSettings() async {
     final ctx = _nav.currentContext;
     if (ctx == null) return;
-    await _refreshDrivers();
-    _outputs = await PhoneSpeakers.listOutputs();
-    if (_outputName.isEmpty || !_outputs.contains(_outputName)) {
-      _outputName = PhoneSpeakers.pickDefault(_outputs);
-    }
-    if (mounted) setState(() {});
+    unawaited(_refreshDrivers());
+    unawaited(_loadOutputs());
     await showGeneralDialog<void>(
       context: ctx,
       barrierDismissible: true,
@@ -1622,7 +1622,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
               const PadSection('About'),
               Text('Phone Pad', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: p.text)),
               const SizedBox(height: 4),
-              Text('Version 1.0.3', style: TextStyle(color: p.secondary)),
+              Text('Version 1.0.4', style: TextStyle(color: p.secondary)),
               const SizedBox(height: 12),
               Text('Use your phone as an Xbox controller on the same Wi-Fi. Games see a virtual Xbox 360 pad.', style: TextStyle(height: 1.4, color: p.secondary)),
               const SizedBox(height: 16),

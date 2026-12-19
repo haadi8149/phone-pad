@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import '../pad_state.dart';
+import 'lan_tls.dart';
 import 'mic_bridge.dart';
 
 class LanAdapter {
@@ -48,6 +49,7 @@ class LanAdapter {
 
 class PadHost {
   HttpServer? _server;
+  HttpServer? _secure;
   final MicBridge _bridge = MicBridge();
   WebSocket? _socket;
   String advertiseIp = '';
@@ -94,8 +96,25 @@ class PadHost {
     }
     _server = server;
     server.listen(_serve);
+    unawaited(_startSecure(server.port));
     unawaited(_bridge.start(targetPort: server.port));
     return joinUrl;
+  }
+
+  Future<void> _startSecure(int httpPort) async {
+    if (_secure != null) return;
+    final tls = await LanTls.load(advertiseIp);
+    if (tls == null) return;
+    for (var port = 8443; port < 8453; port++) {
+      try {
+        final secure = await HttpServer.bindSecure(InternetAddress.anyIPv4, port, tls);
+        _secure = secure;
+        secure.listen(_serve);
+        return;
+      } on SocketException {
+        continue;
+      }
+    }
   }
 
   File? _partFile(String name) {
@@ -135,11 +154,20 @@ class PadHost {
   }
 
   Future<void> _serve(HttpRequest request) async {
+      request.response.headers.set('Access-Control-Allow-Origin', '*');
+      request.response.headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      request.response.headers.set('Access-Control-Allow-Headers', 'Content-Type');
+      if (request.method == 'OPTIONS') {
+        request.response.statusCode = HttpStatus.noContent;
+        await request.response.close();
+        return;
+      }
       if (request.uri.path == '/mic-origin') {
         request.response.headers.contentType = ContentType.json;
         request.response.headers.set('Cache-Control', 'no-store');
         request.response.write(jsonEncode({
           'url': _bridge.origin,
+          'lan': lanMicUrl,
           'error': _bridge.lastError,
         }));
         await request.response.close();
@@ -196,7 +224,7 @@ class PadHost {
       await request.response.close();
   }
 
-  static const assetVersion = '37';
+  static const assetVersion = '38';
 
   String get lanJoinUrl {
     final port = _server?.port ?? 8080;
@@ -204,6 +232,12 @@ class PadHost {
   }
 
   String get joinUrl => lanJoinUrl;
+
+  String get lanMicUrl {
+    final port = _secure?.port;
+    if (port == null) return '';
+    return 'https://$advertiseIp:$port/play?v=$assetVersion&mic=1';
+  }
 
   String get micOrigin => _bridge.origin;
 
@@ -268,8 +302,10 @@ class PadHost {
     await _socket?.close();
     _socket = null;
     await _server?.close(force: true);
+    await _secure?.close(force: true);
     await _bridge.close();
     _server = null;
+    _secure = null;
   }
 
   void _drop(WebSocket socket) {
@@ -624,12 +660,24 @@ async function startPhoneMic() {
   if (micStream) return;
   if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     status.textContent = 'Opening the microphone…';
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 20; i++) {
       try {
         const res = await fetch('/mic-origin', {cache:'no-store'});
         const data = await res.json();
         if (data.url) {
-          location.replace(data.url + '/play?v=37&mic=1');
+          try {
+            const stop = new AbortController();
+            const timer = setTimeout(() => stop.abort(), 2000);
+            const probe = await fetch(data.url + '/mic-origin', {cache:'no-store', signal: stop.signal});
+            clearTimeout(timer);
+            if (!probe.ok) throw new Error('probe');
+            location.replace(data.url + '/play?v=38&mic=1');
+            return;
+          } catch (err) {}
+        }
+        if (data.lan) {
+          status.textContent = 'If the phone warns about the certificate, tap Advanced, then Continue.';
+          location.replace(data.lan);
           return;
         }
         if (data.error) {

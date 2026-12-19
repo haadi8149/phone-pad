@@ -241,8 +241,6 @@ class DriverSetup {
       await Process.run('sc', ['start', 'ViGEmBus']);
     }
     await Process.run('sc', ['start', 'VBAudioVACMME']);
-    if (_busPresent(await _busStatus()) && (await _busStatus()).contains('RUNNING')) return;
-    await runHelper('start');
   }
 
   static Future<bool> driverInstalled() async {
@@ -251,20 +249,12 @@ class DriverSetup {
         await ensureClientLibrary();
       } catch (_) {}
       var status = await _busStatus();
-      if (_busPresent(status) && status.contains('RUNNING') && _validLibrary(dllFile)) return true;
-      if (_busPresent(status) && !status.contains('RUNNING')) {
+      if (!_busPresent(status)) return false;
+      if (!status.contains('RUNNING')) {
         await Process.run('sc', ['start', 'ViGEmBus']);
         status = await _busStatus();
-        if (status.contains('RUNNING') && _validLibrary(dllFile)) return true;
       }
-      final detected = await runHelper('detect-xbox');
-      if (detected == 'ok') {
-        try {
-          await ensureClientLibrary();
-        } catch (_) {}
-        return _validLibrary(dllFile) && (await _busStatus()).contains('RUNNING');
-      }
-      return false;
+      return status.contains('RUNNING') && _validLibrary(dllFile);
     }
     if (Platform.isLinux) {
       return File('/dev/uinput').existsSync();

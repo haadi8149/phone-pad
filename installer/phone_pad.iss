@@ -1,5 +1,5 @@
 #define MyAppName "Phone Pad"
-#define MyAppVersion "1.0.3"
+#define MyAppVersion "1.0.4"
 #define MyAppPublisher "Phone Pad"
 #define MyAppExeName "phone_pad.exe"
 #define MyAppURL "https://github.com/haadi8149/phone-pad"

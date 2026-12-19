@@ -57,23 +57,9 @@ class PhoneSpeakers {
     }
     if (!Platform.isWindows) return false;
     await Process.run('sc', ['start', 'VBAudioVACMME']);
-    if (playbackNames().any(_isCable) || captureNames().any(_isCable)) {
-      _knownReady = true;
-      return true;
-    }
-    final result = await Process.run('powershell', [
-      '-NoProfile',
-      '-Command',
-      "(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { \$_.FriendlyName -match 'VB-Audio|CABLE Input|CABLE Output' -and \$_.Status -eq 'OK' } | Measure-Object).Count",
-    ]);
-    final count = int.tryParse('${result.stdout}'.trim()) ?? 0;
-    if (count > 0) {
-      _knownReady = true;
-      return true;
-    }
-    final detected = await DriverSetup.runHelper('detect-audio');
-    _knownReady = detected == 'ok';
-    return _knownReady;
+    final ready = playbackNames().any(_isCable) || captureNames().any(_isCable);
+    _knownReady = ready;
+    return ready;
   }
 
   static List<String> playbackNames() {

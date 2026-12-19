@@ -15,9 +15,18 @@
 2. Run the installer. It installs Phone Pad and adds a Start Menu shortcut. Drivers are not installed until you choose them in the app.
 3. On the driver page, install **Virtual Xbox controller** and **Virtual audio cable**, or tap **Later** and add them in Settings.
 4. Connect your phone to the same Wi-Fi as the PC and scan the QR code with Safari or Chrome.
-5. Tap **Mic** on the pad, then **Allow**, if you want the phone microphone on this PC.
+5. Tap **Mic** on the pad, then **Allow**, if you want the phone microphone on this PC. If the phone shows a certificate warning, tap **Advanced**, then **Continue**.
 
 Or build from source: `flutter pub get` and `flutter build windows --release`. The app is in `build/windows/x64/runner/Release/`.
+
+## What's new in 1.0.4
+
+- **Later** and **Settings** open immediately. Driver checks no longer freeze those clicks.
+- Driver detection uses the Windows services and sound devices already on the PC, so the app stays responsive.
+- The QR code still uses the selected Wi-Fi address, and it updates when that address changes.
+- **Mic** no longer sends the phone to a Cloudflare name the phone cannot open.
+- If that microphone link fails, the phone stays on this PC. Accept the certificate warning if it appears, then allow the microphone.
+- Closing Phone Pad still stops the pad, audio, and microphone helper.
 
 > Requires Flutter 3.38+ and Visual Studio with the Windows desktop C++ workload. The installer is the easy path for most people.
 
