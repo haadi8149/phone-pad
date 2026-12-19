@@ -8,12 +8,17 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../pad_state.dart';
+import 'pad_drivers.dart';
 import 'pad_host.dart';
 import 'speaker_sink.dart';
 import 'ui.dart';
 import 'vigem_pad.dart';
 import 'voice_io.dart';
 import 'xbox_preview.dart';
+
+String _plainError(Object error) {
+  return '$error'.replaceFirst('Bad state: ', '').replaceFirst('Exception: ', '').replaceFirst('SocketException: ', '');
+}
 
 class DesktopApp extends StatefulWidget {
   const DesktopApp({super.key});
@@ -28,15 +33,19 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
   bool _loading = true;
   bool _working = false;
   bool _installFailed = false;
-  bool _driverReady = false;
+  bool _xboxReady = false;
+  bool _cableReady = false;
+  PadDriverId? _busyDriver;
   int _settingsTab = 0;
   ThemeMode _themeMode = ThemeMode.system;
   bool _setupForward = true;
   String _status = '';
   String _joinUrl = '';
   bool _connected = false;
+  bool _padLive = false;
   bool _phoneMic = false;
   bool _pcMic = false;
+  bool? _exclusive;
   bool _hearLocal = false;
   bool _browserOnly = false;
   bool _alwaysOnTop = false;
@@ -71,6 +80,11 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
   }
 
   Future<void> _boot() async {
+    try {
+      await PhoneSpeakers.repairWindowsAudio();
+    } catch (error) {
+      if (mounted) setState(() => _padError = 'Could not restore PC playback: $error');
+    }
     final prefs = await SharedPreferences.getInstance();
     final done = prefs.getBool(_setupKey) ?? false;
     _browserOnly = prefs.getBool('browser_only') ?? false;
@@ -85,17 +99,38 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
       'dark' => ThemeMode.dark,
       _ => ThemeMode.system,
     };
-    await windowManager.setIgnoreMouseEvents(false);
-    if (_alwaysOnTop) await windowManager.setAlwaysOnTop(true);
-    final installed = await DriverSetup.driverInstalled();
     if (!mounted) return;
     setState(() {
-      _driverReady = installed;
-      _loading = false;
-      _step = done && _driverReady ? 2 : 0;
+      _loading = true;
+      _status = 'Checking this PC…';
     });
-    if (_step == 2) await _openSession();
+    unawaited(windowManager.setIgnoreMouseEvents(false));
+    if (_alwaysOnTop) unawaited(windowManager.setAlwaysOnTop(true));
+    final xbox = await DriverSetup.driverInstalled();
+    final cable = await PhoneSpeakers.endpointReady();
+    if (!mounted) return;
+    final ready = done && xbox && cable;
+    setState(() {
+      _loading = false;
+      _xboxReady = xbox;
+      _cableReady = cable;
+      _step = ready ? 2 : (done ? 1 : 0);
+      _status = '';
+    });
+    if (ready) unawaited(_openSession());
   }
+
+  Future<void> _refreshDrivers() async {
+    final xbox = await DriverSetup.driverInstalled();
+    final cable = await PhoneSpeakers.endpointReady();
+    if (!mounted) return;
+    setState(() {
+      _xboxReady = xbox;
+      _cableReady = cable;
+    });
+  }
+
+  bool _readyFor(PadDriverId id) => id == PadDriverId.xbox ? _xboxReady : _cableReady;
 
   void _goStep(int next) {
     if (next == _step) return;
@@ -133,55 +168,165 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
     );
   }
 
-  Future<void> _install() async {
-    setState(() { _working = true; _installFailed = false; _status = 'Starting…'; });
+  bool get _driversBusy => _working || _busyDriver != null;
+
+  Future<void> _installDriver(PadDriverId id) async {
+    if (_driversBusy) return;
+    setState(() {
+      _busyDriver = id;
+      _installFailed = false;
+      _status = 'Starting…';
+    });
     try {
-      await DriverSetup.downloadRequirements((text) {
+      await PadDrivers.install(id, (text) {
         if (mounted) setState(() => _status = text);
       });
-      for (var i = 0; i < 40; i++) {
-        if (await DriverSetup.driverInstalled()) break;
-        await Future<void>.delayed(const Duration(seconds: 2));
-        if (mounted) setState(() => _status = 'Waiting for the driver install to finish…');
-      }
-      final ready = await DriverSetup.driverInstalled();
+      await _refreshDrivers();
       if (!mounted) return;
+      final ready = _readyFor(id);
+      if (!ready) {
+        throw StateError(_missingReason(id));
+      }
       setState(() {
-        _driverReady = ready;
-        _working = false;
-        _installFailed = !ready;
-        _status = ready ? 'Driver is ready' : 'Install the driver, then press Check again';
+        _busyDriver = null;
+        _installFailed = false;
+        _status = 'Installed';
       });
     } catch (error) {
       if (!mounted) return;
-      setState(() { _working = false; _installFailed = true; _status = '$error'.replaceFirst('Bad state: ', ''); });
+      await _showInstallError(error);
+      if (!mounted) return;
+      setState(() {
+        _busyDriver = null;
+        _installFailed = true;
+        _status = _plainError(error).replaceFirst('RESTART: ', '');
+      });
+    }
+  }
+
+  String _missingReason(PadDriverId id) {
+    if (id == PadDriverId.audio) {
+      return 'The audio cable did not appear in Windows sound devices.';
+    }
+    return 'The Xbox driver did not start. Approve the ViGEmBus window, then press Install again.';
+  }
+
+  Future<void> _showInstallError(Object error) async {
+    final text = _plainError(error);
+    if (!text.startsWith('RESTART:')) return;
+    final why = text.replaceFirst('RESTART: ', '');
+    final ctx = _nav.currentContext;
+    if (ctx == null) return;
+    final restart = await showDialog<bool>(
+      context: ctx,
+      builder: (context) => AlertDialog(
+        title: const Text('Restart to start the audio cable'),
+        content: Text(why),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Not now')),
+          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Restart PC')),
+        ],
+      ),
+    );
+    if (restart == true) {
+      await Process.run('shutdown', [
+        '/r',
+        '/t',
+        '20',
+        '/c',
+        'Phone Pad: Windows starts the audio cable when the PC starts.',
+      ]);
+    }
+  }
+
+  Future<void> _installAllDrivers() async {
+    if (_driversBusy) return;
+    setState(() {
+      _working = true;
+      _installFailed = false;
+      _status = 'Installing every required driver…';
+    });
+    final problems = <String>[];
+    try {
+      for (final driver in PadDrivers.all) {
+        if (_readyFor(driver.id)) continue;
+        setState(() {
+          _busyDriver = driver.id;
+          _status = 'Installing ${driver.title}…';
+        });
+        try {
+          await PadDrivers.install(driver.id, (text) {
+            if (mounted) setState(() => _status = text);
+          });
+          await _refreshDrivers();
+          if (!_readyFor(driver.id)) problems.add('${driver.title}: ${_missingReason(driver.id)}');
+        } catch (error) {
+          await _showInstallError(error);
+          problems.add('${driver.title}: ${_plainError(error).replaceFirst('RESTART: ', '')}');
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _working = false;
+        _busyDriver = null;
+        _installFailed = problems.isNotEmpty;
+        _status = problems.isEmpty ? 'All drivers are ready' : problems.join('\n');
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _working = false;
+        _busyDriver = null;
+        _installFailed = true;
+        _status = _plainError(error);
+      });
     }
   }
 
   Future<void> _openSession() async {
     try {
-      if (Platform.isWindows) _pad.open(DriverSetup.dllFile.path);
+      var padNote = '';
+      if (Platform.isWindows) {
+        try {
+          await DriverSetup.ensureClientLibrary();
+          if (await DriverSetup.driverInstalled()) {
+            _pad.open(DriverSetup.dllFile.path);
+            _pad.plug();
+            _pad.update(PadFrame());
+            _padLive = _pad.isReady;
+            if (!_padLive) {
+              padNote = 'The controller driver is installed. Close Phone Pad and open it again if a game still does not see it.';
+            }
+          } else {
+            _padLive = false;
+            padNote = '';
+          }
+        } catch (error) {
+          _padLive = false;
+          padNote = _plainError(error);
+        }
+      }
       _host.browserOnly = _browserOnly;
       final url = await _host.start();
       final adapters = await PadHost.listAdapters();
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool(_setupKey, true);
       if (!mounted) return;
-      _outputs = await PhoneSpeakers.listOutputs();
-      unawaited(PhoneSpeakers.restoreWindowsAudio());
       _ensureVoice();
       setState(() {
         _adapters = adapters;
         _joinUrl = url;
         _step = 2;
-        _padError = '';
+        _status = '';
+        _padError = padNote;
       });
+      unawaited(_loadOutputs());
     } catch (error) {
       if (!mounted) return;
       setState(() {
-        _step = 1;
-        _padError = '';
-        _status = '$error'.replaceFirst('Bad state: ', '').replaceFirst('SocketException: ', '');
+        _step = 2;
+        _padError = _plainError(error);
+        _status = '';
       });
     }
   }
@@ -197,20 +342,26 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
       }
     });
     if (connected) {
-      try {
-        _pad.plug();
-      } catch (error) {
-        if (mounted) setState(() => _padError = '$error'.replaceFirst('Bad state: ', ''));
+      if (!_pad.isReady) {
+        try {
+          _pad.plug();
+          _padLive = _pad.isReady;
+        } catch (error) {
+          _padLive = false;
+          if (mounted) setState(() => _padError = _plainError(error));
+        }
       }
-      if (!_pcMic) setState(() => _pcMic = true);
       _pushCfg();
       unawaited(_applyAudioRoute());
     } else {
-      _pad.unplug();
+      try {
+        _pad.update(PadFrame());
+      } catch (_) {}
+      _live.value = PadFrame();
       _routeTimer?.cancel();
       _phoneMic = false;
       _pcMic = false;
-      unawaited(_shutdownAudio(restore: true));
+      unawaited(_applyAudioRoute());
     }
   }
 
@@ -258,6 +409,35 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
     else _audioBusy = true;
     try {
       _routeTimer?.cancel();
+      if (!_pcMic || !_connected) {
+        await PhoneSpeakers.endExclusive();
+        _exclusive = null;
+      } else if (_exclusive == null) {
+        final choice = await showDialog<bool>(
+          context: _nav.currentContext!,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Play PC sound only on the phone?'),
+            content: const Text('Phone only sends Windows playback to the virtual cable and silences this PC. Keep both copies sound to the phone and leaves your headset and speakers playing.'),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx,false), child: const Text('Keep both')),
+              TextButton(onPressed: () => Navigator.pop(ctx,true), child: const Text('Phone only')),
+            ],
+          ),
+        );
+        if (!mounted || !_connected || !_pcMic) {
+          await PhoneSpeakers.endExclusive();
+          _exclusive = null;
+          return;
+        }
+        if (choice == null) {
+          setState(() => _pcMic = false);
+          _pushCfg();
+          _audioAgain = true;
+          return;
+        }
+        if (choice) await PhoneSpeakers.startExclusive();
+        _exclusive = choice;
+      }
       final any = _phoneMic || _pcMic || _hearLocal;
       if (!any) {
         await _shutdownAudio(restore: true);
@@ -269,19 +449,29 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
       try {
         if (_phoneMic) {
           await PhoneSpeakers.useCableAsMic();
+          await Future<void>.delayed(const Duration(milliseconds: 250));
         } else {
           await PhoneSpeakers.restoreCapture();
         }
       } catch (_) {}
       _restartVoice();
       if (!mounted) return;
-      if (_pcMic) {
+      if (_phoneMic && !_voice.hasCable) {
+        setState(() => _padError = 'Phone mic is not reaching Discord or Voice Recorder. Toggle Hear the phone off and on.');
+      } else if (_pcMic) {
         setState(() => _padError = _voice.hasCapture
-            ? 'PC sound is copied to the phone. Windows speakers or headset keep playing here.'
+            ? (_exclusive == true ? 'Phone only: this PC is silent and game sound is playing on the phone.' : 'PC sound is copied to the phone. Windows speakers or headset keep playing here.')
             : 'Could not copy PC sound. Toggle Send PC sound again.');
-      } else if (_padError.contains('copied') || _padError.contains('PC sound') || _padError.contains('CABLE') || _padError.contains('YouTube') || _padError.contains('muted') || _padError.contains('monitor') || _padError.contains('phone only') || _padError.contains('headset')) {
+      } else if (_padError.contains('copied') || _padError.contains('PC sound') || _padError.contains('CABLE') || _padError.contains('YouTube') || _padError.contains('muted') || _padError.contains('monitor') || _padError.contains('phone only') || _padError.contains('headset') || _padError.contains('Discord') || _padError.contains('Voice Recorder')) {
         setState(() => _padError = '');
       }
+      if (_exclusive == true && !_voice.hasCapture) throw StateError('Could not stream VB-CABLE to the phone');
+    } catch (error) {
+      if (mounted) setState(() { _pcMic = false; _padError = '$error'; });
+      _pushCfg();
+      await PhoneSpeakers.endExclusive();
+      _exclusive = null;
+      _restartVoice();
     } finally {
       if (mounted) setState(() => _audioBusy = false);
       else _audioBusy = false;
@@ -300,12 +490,28 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
     }
   }
 
+  Future<void> _loadOutputs() async {
+    try {
+      final outputs = PhoneSpeakers.playbackNames()
+          .where((name) {
+            final lower = name.toLowerCase();
+            return !lower.contains('cable') && !lower.contains('vb-audio');
+          })
+          .toList();
+      if (!mounted || outputs.isEmpty) return;
+      setState(() => _outputs = outputs);
+    } catch (_) {}
+  }
+
   Future<void> _shutdownAudio({required bool restore}) async {
+    await PhoneSpeakers.endExclusive();
+    _exclusive = null;
     _routeTimer?.cancel();
     if (_voice.isOpen) _voice.stop();
-    if (!restore) return;
+    if (!restore || !PhoneSpeakers.micWasRerouted) return;
     try {
-      await PhoneSpeakers.restoreWindowsAudio(preferredPlayback: _outputName);
+      await PhoneSpeakers.restoreWindowsAudio(preferredPlayback: _outputName)
+          .timeout(const Duration(seconds: 8));
     } catch (_) {}
   }
 
@@ -367,7 +573,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
       }
     }
     try {
-      _voice.start(_sendPcMic, loopback: needLoop, playback: needPlay, tapCable: needCable);
+      _voice.start(_sendPcMic, preferCable: _exclusive == true, loopback: needLoop, playback: needPlay, tapCable: needCable);
     } catch (_) {}
   }
 
@@ -393,9 +599,10 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
   }
 
   Future<void> _closeWindow() async {
+    _pad.close();
     await _shutdownAudio(restore: true);
     await _host.close();
-    _pad.close();
+    await windowManager.setPreventClose(false);
     await windowManager.destroy();
   }
 
@@ -405,7 +612,6 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
     _live.dispose();
     _routeTimer?.cancel();
     _voice.stop();
-    unawaited(PhoneSpeakers.restoreWindowsAudio(preferredPlayback: _outputName));
     _pad.close();
     unawaited(_host.close());
     super.dispose();
@@ -438,7 +644,21 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
               switchInCurve: PadMotion.curve,
               switchOutCurve: Curves.easeInCubic,
               child: _loading
-                  ? const Center(key: ValueKey('boot'), child: CircularProgressIndicator(color: PadTheme.accent))
+                  ? Center(
+                      key: const ValueKey('boot'),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const CircularProgressIndicator(color: PadTheme.accent),
+                          const SizedBox(height: 18),
+                          Text(
+                            _status.isEmpty ? 'Starting…' : _status,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: PadColors.of(context).secondary, fontSize: 15),
+                          ),
+                        ],
+                      ),
+                    )
                   : _step == 2
                       ? KeyedSubtree(key: const ValueKey('ready'), child: _ready(context))
                       : KeyedSubtree(key: const ValueKey('setup'), child: _setupShell(context)),
@@ -531,7 +751,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(48, 12, 48, 28),
                     child: SizedBox(
-                      width: 480,
+                      width: 540,
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
@@ -551,29 +771,43 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
   }
 
   Widget _setupActions(bool welcome, PadColors p) {
+    final missing = PadDrivers.all.where((d) => !_readyFor(d.id)).isNotEmpty;
     return PadEnter(
       delay: const Duration(milliseconds: 280),
       child: Row(
         children: [
           if (!welcome)
             TextButton(
-              onPressed: _working ? null : () => _goStep(0),
+              onPressed: _driversBusy ? null : () => _goStep(0),
               child: Text('Back', style: TextStyle(color: p.secondary, fontSize: 15, fontWeight: FontWeight.w500)),
             )
           else
             Text('Same Wi‑Fi on phone and PC', style: TextStyle(color: p.secondary, fontSize: 13)),
           const Spacer(),
+          if (!welcome && missing)
+            TextButton(
+              onPressed: _driversBusy ? null : _openSession,
+              child: Text('Later', style: TextStyle(color: p.secondary, fontSize: 15, fontWeight: FontWeight.w500)),
+            ),
+          if (!welcome && missing) const SizedBox(width: 8),
           PadPrimary(
-            label: _working ? 'Working…' : welcome ? 'Continue' : _driverReady ? 'Get Started' : _installFailed ? 'Try again' : 'Install',
-            onPressed: _working
+            label: welcome
+                ? 'Continue'
+                : _driversBusy
+                    ? 'Working…'
+                    : missing
+                        ? 'Install all'
+                        : 'Get Started',
+            onPressed: _driversBusy
                 ? null
                 : () {
                     if (welcome) {
+                      unawaited(_refreshDrivers());
                       _goStep(1);
-                    } else if (_driverReady) {
-                      _openSession();
+                    } else if (missing) {
+                      unawaited(_installAllDrivers());
                     } else {
-                      _install();
+                      _openSession();
                     }
                   },
           ),
@@ -655,117 +889,116 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
   }
 
   Widget _driverBody(PadColors p) {
-    final ready = _driverReady && !_working;
-    final title = ready ? 'You’re all set' : 'Install the Xbox driver';
-    final blurb = ready
-        ? 'Games on this PC will see a virtual Xbox controller from your phone.'
-        : DriverSetup.setupBlurb;
-    final Color statusColor;
-    final String headline;
-    if (_working) {
-      statusColor = PadTheme.accent;
-      headline = 'Installing';
-    } else if (_driverReady) {
-      statusColor = p.ok;
-      headline = 'Xbox driver is ready';
-    } else if (_installFailed) {
-      statusColor = p.danger;
-      headline = 'Needs your permission';
-    } else {
-      statusColor = p.secondary;
-      headline = 'Not installed yet';
-    }
+    final allReady = PadDrivers.all.every((d) => _readyFor(d.id));
     return Column(
       children: [
-        const PadEnter(
-          duration: Duration(milliseconds: 480),
-          fromY: 18,
-          fromScale: 0.96,
-          child: Image(image: AssetImage('assets/controller/xbox_photo.png'), height: 148, filterQuality: FilterQuality.high),
-        ),
-        const SizedBox(height: 22),
         PadEnter(
-          delay: const Duration(milliseconds: 80),
+          delay: const Duration(milliseconds: 40),
           child: Text(
-            title,
+            allReady ? 'You’re all set' : 'Install the drivers',
             textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 34, fontWeight: FontWeight.w700, letterSpacing: -1.1, color: p.text),
+            style: TextStyle(fontSize: 32, fontWeight: FontWeight.w700, letterSpacing: -1.1, color: p.text),
           ),
         ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 8),
         PadEnter(
-          delay: const Duration(milliseconds: 140),
+          delay: const Duration(milliseconds: 90),
           child: Text(
-            blurb,
+            'Each driver asks Windows once. If one cannot be installed, the reason is shown here.',
             textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 16, height: 1.45, color: p.secondary),
+            style: TextStyle(fontSize: 15, height: 1.45, color: p.secondary),
           ),
         ),
-        const SizedBox(height: 24),
-        PadEnter(
-          delay: const Duration(milliseconds: 220),
-          fromY: 16,
-          child: PadCard(
-            padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
-            child: Row(
+        const SizedBox(height: 18),
+        for (var i = 0; i < PadDrivers.all.length; i++) ...[
+          PadEnter(
+            delay: Duration(milliseconds: 140 + i * 60),
+            fromY: 12,
+            child: _driverTile(p, PadDrivers.all[i]),
+          ),
+          if (i != PadDrivers.all.length - 1) const SizedBox(height: 10),
+        ],
+        if (_status.isNotEmpty || _installFailed || _padError.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          if (_driversBusy)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: LinearProgressIndicator(color: PadTheme.accent, backgroundColor: p.fill),
+            ),
+          if (_status.isNotEmpty)
+            Text(_status, textAlign: TextAlign.center, style: TextStyle(color: _installFailed ? p.danger : p.secondary, height: 1.4, fontSize: 13)),
+          if (_padError.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(_padError, textAlign: TextAlign.center, style: TextStyle(color: p.danger, fontSize: 13)),
+            ),
+        ],
+      ],
+    );
+  }
+
+  Widget _driverTile(PadColors p, PadDriverInfo driver, {VoidCallback? onChanged}) {
+    final ready = _readyFor(driver.id);
+    final busy = _busyDriver == driver.id || (_working && !ready);
+    final statusColor = ready ? p.ok : busy ? PadTheme.accent : p.secondary;
+    return PadCard(
+      padding: const EdgeInsets.fromLTRB(16, 14, 14, 14),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: 36,
+            height: 36,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(color: statusColor.withValues(alpha: 0.16), shape: BoxShape.circle),
+            child: Icon(ready ? Icons.check : driver.icon, size: 18, color: statusColor),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                AnimatedContainer(
-                  duration: PadMotion.page,
-                  width: 36,
-                  height: 36,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(color: statusColor.withValues(alpha: 0.16), shape: BoxShape.circle),
-                  child: Icon(
-                    _working ? Icons.downloading_outlined : _driverReady ? Icons.check : _installFailed ? Icons.error_outline : Icons.shield_outlined,
-                    size: 18,
-                    color: statusColor,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      AnimatedSwitcher(
-                        duration: PadMotion.hover,
-                        child: Text(headline, key: ValueKey(headline), style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: p.text)),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        _status.isEmpty
-                            ? (_driverReady ? 'ViGEmBus 1.22.0 is installed. You can continue.' : 'Windows will ask you to allow the installer.')
-                            : _status,
-                        style: TextStyle(color: p.secondary, height: 1.4, fontSize: 13),
-                      ),
-                      AnimatedSize(
-                        duration: PadMotion.page,
-                        curve: PadMotion.curve,
-                        child: _working
-                            ? Padding(
-                                padding: const EdgeInsets.only(top: 12),
-                                child: LinearProgressIndicator(color: PadTheme.accent, backgroundColor: p.fill),
-                              )
-                            : const SizedBox.shrink(),
-                      ),
-                      if (_installFailed)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 8),
-                          child: Text('Choose Yes on the Windows prompt, then try again.', style: TextStyle(color: p.danger, height: 1.4, fontSize: 13)),
+                Row(
+                  children: [
+                    Flexible(child: Text(driver.title, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: p.text))),
+                    if (driver.important) ...[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: PadTheme.accent.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(999),
                         ),
-                      if (_padError.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 8),
-                          child: Text(_padError, style: TextStyle(color: p.danger, fontSize: 13)),
-                        ),
+                        child: const Text('Important', style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, letterSpacing: 0.2, color: PadTheme.accent)),
+                      ),
                     ],
-                  ),
+                  ],
                 ),
+                const SizedBox(height: 3),
+                Text(driver.subtitle, style: TextStyle(fontSize: 13, height: 1.35, color: p.secondary)),
+                const SizedBox(height: 2),
+                Text(ready ? 'Installed' : driver.permission, style: TextStyle(fontSize: 12, height: 1.35, color: ready ? p.ok : p.secondary)),
               ],
             ),
           ),
-        ),
-      ],
+          const SizedBox(width: 10),
+          if (ready)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text('Ready', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: p.ok)),
+            )
+          else
+            PadGhost(
+              label: busy ? '…' : 'Install',
+              onPressed: _driversBusy
+                  ? null
+                  : () async {
+                      await _installDriver(driver.id);
+                      onChanged?.call();
+                    },
+            ),
+        ],
+      ),
     );
   }
 
@@ -811,7 +1044,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
       curve: PadMotion.curve,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       decoration: BoxDecoration(
-        color: _connected ? p.ok.withValues(alpha: 0.16) : p.fill.withValues(alpha: 0.5),
+        color: _connected || _padLive ? p.ok.withValues(alpha: 0.16) : p.fill.withValues(alpha: 0.5),
         borderRadius: BorderRadius.circular(999),
       ),
       child: Row(
@@ -819,14 +1052,14 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
         children: [
           AnimatedSwitcher(
             duration: PadMotion.press,
-            child: Icon(_connected ? Icons.check_circle : Icons.sensors, key: ValueKey(_connected), size: 14, color: _connected ? p.ok : p.secondary),
+            child: Icon(_connected || _padLive ? Icons.check_circle : Icons.sensors, key: ValueKey('$_connected$_padLive'), size: 14, color: _connected || _padLive ? p.ok : p.secondary),
           ),
           const SizedBox(width: 6),
           AnimatedSwitcher(
             duration: PadMotion.hover,
             child: Text(
-              _connected ? 'Xbox controller live' : 'Waiting for phone',
-              key: ValueKey(_connected),
+              _connected ? 'Xbox controller live' : (_padLive ? 'Xbox controller on' : 'Waiting for phone'),
+              key: ValueKey('$_connected$_padLive'),
               style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: p.text),
             ),
           ),
@@ -846,9 +1079,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
           Text('Scan to connect', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700, letterSpacing: -0.6, color: p.text)),
           const SizedBox(height: 6),
           Text(
-            _joinUrl.startsWith('https:')
-                ? 'Safari will warn once. Tap Show Details, then Visit this website.'
-                : 'Phone app opens if it is installed. Otherwise this is the web pad.',
+            'Scan with Phone Pad, or with the phone camera. The app opens full screen.',
             style: TextStyle(color: p.secondary, height: 1.4, fontSize: 13),
           ),
           const SizedBox(height: 18),
@@ -863,7 +1094,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
                 switchInCurve: PadMotion.curve,
                 child: _joinUrl.isEmpty
                     ? const SizedBox(key: ValueKey('qr-wait'), width: 168, height: 168, child: Center(child: CircularProgressIndicator(color: PadTheme.accent)))
-                    : QrImageView(key: ValueKey(_joinUrl), data: _joinUrl, size: 168, backgroundColor: Colors.white),
+                    : QrImageView(key: ValueKey(_host.appJoinUrl), data: _host.appJoinUrl, size: 168, backgroundColor: Colors.white),
               ),
             ),
           ),
@@ -948,7 +1179,11 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
         PadEnter(
           delay: const Duration(milliseconds: 80),
           child: Text(
-            _connected ? 'Games see an Xbox controller. Leave this window open while you play.' : 'Leave this window open. Scan the code from your phone.',
+            _connected
+                ? 'Games see an Xbox controller. Leave this window open while you play.'
+                : _padLive
+                    ? 'The Xbox controller is already on this PC. Scan the code, then press buttons on your phone. If a game was already open, close it and open it again.'
+                    : 'Leave this window open. Scan the code from your phone.',
             textAlign: TextAlign.center,
             style: TextStyle(color: p.secondary, fontSize: 16, height: 1.4),
           ),
@@ -998,9 +1233,67 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
     );
   }
 
+  Future<void> _confirmUninstall() async {
+    final nav = _nav.currentState;
+    if (nav == null) return;
+    final colors = Theme.of(nav.context).extension<PadColors>() ?? PadColors.light;
+    final go = await showDialog<bool>(
+      context: nav.context,
+      builder: (context) => AlertDialog(
+        title: const Text('Uninstall Phone Pad?'),
+        content: const Text(
+          'This removes the app, the virtual Xbox driver, and the virtual audio cable, and restores your microphone. Windows will ask for administrator approval.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text('Uninstall', style: TextStyle(color: colors.text)),
+          ),
+        ],
+      ),
+    );
+    if (go != true) return;
+    await _launchUninstaller();
+  }
+
+  Future<void> _launchUninstaller() async {
+    if (!Platform.isWindows) return;
+    const key = r'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{E8C4D2A1-7B5F-4E19-9A63-2F8C1D5E6B70}_is1';
+    final query = await Process.run('reg', ['query', key, '/v', 'UninstallString']);
+    final text = '${query.stdout}';
+    final match = RegExp(r'UninstallString\s+REG_SZ\s+(.+)').firstMatch(text);
+    if (match != null) {
+      var command = match.group(1)!.trim();
+      if (command.startsWith('"')) {
+        final end = command.indexOf('"', 1);
+        command = end > 1 ? command.substring(1, end) : command.replaceAll('"', '');
+      }
+      await Process.start(command, ['/SILENT'], mode: ProcessStartMode.detached);
+    } else {
+      final script = File('${File(Platform.resolvedExecutable).parent.path}\\uninstall_drivers.ps1');
+      final fallback = File(r'installer\uninstall_drivers.ps1');
+      final path = script.existsSync() ? script.path : fallback.path;
+      final quoted = path.replaceAll("'", "''");
+      await Process.start(
+        'powershell',
+        [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-Command',
+          "Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','$quoted' -Verb RunAs",
+        ],
+        mode: ProcessStartMode.detached,
+      );
+    }
+    await _closeWindow();
+  }
+
   Future<void> _openSettings() async {
     final ctx = _nav.currentContext;
     if (ctx == null) return;
+    await _refreshDrivers();
     _outputs = await PhoneSpeakers.listOutputs();
     if (_outputName.isEmpty || !_outputs.contains(_outputName)) {
       _outputName = PhoneSpeakers.pickDefault(_outputs);
@@ -1038,7 +1331,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
               child: LayoutBuilder(
                 builder: (context, box) {
                   final w = box.maxWidth.clamp(420.0, 560.0);
-                  final h = box.maxHeight.clamp(300.0, 400.0);
+                  final h = box.maxHeight.clamp(300.0, 460.0);
                   final slim = w < 500;
                   return SizedBox(
                     width: w,
@@ -1083,7 +1376,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
                                         ],
                                       ),
                                     ),
-                                    Expanded(child: _settingsBody(apply, context, p)),
+                                    Expanded(child: _settingsBody(apply, p)),
                                   ],
                                 )
                               : Row(
@@ -1121,7 +1414,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
                                       ),
                                     ),
                                     VerticalDivider(width: 1, color: p.line),
-                                    Expanded(child: _settingsBody(apply, context, p)),
+                                    Expanded(child: _settingsBody(apply, p)),
                                   ],
                                 ),
                         ),
@@ -1138,7 +1431,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
     );
   }
 
-  Widget _settingsBody(void Function(VoidCallback fn) apply, BuildContext dialogContext, PadColors p) {
+  Widget _settingsBody(void Function(VoidCallback fn) apply, PadColors p) {
     return Align(
       alignment: Alignment.topLeft,
       child: AnimatedSwitcher(
@@ -1195,13 +1488,19 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
                 _savePref('move_sens', _moveSens);
                 _pushCfg();
               }),
+              const SizedBox(height: 8),
+              PadGhost(
+                label: 'Recenter gyro',
+                icon: Icons.filter_center_focus,
+                onPressed: _connected ? _host.sendGyroRecenter : null,
+              ),
             ],
           ),
         2 => Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const PadSection('Audio'),
-              Text('Phone Pad follows Windows. Pick your headset in Windows Sound — this app will not change it.', style: TextStyle(color: p.secondary, fontSize: 13)),
+              Text('Keep both copies PC sound to the phone and leaves Windows playback alone. Phone only silences this PC until you turn Send PC sound off.', style: TextStyle(color: p.secondary, fontSize: 13)),
               const SizedBox(height: 12),
               PadSwitchRow(title: 'Play on this PC', subtitle: 'Play the phone microphone on this PC.', value: _hearLocal, onChanged: (v) {
                 apply(() => _hearLocal = v);
@@ -1218,7 +1517,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
               ),
               PadSwitchRow(
                 title: 'Send PC sound to the phone',
-                subtitle: 'YouTube and games also play on the phone. Windows speakers stay on.',
+                subtitle: 'YouTube and games also play on the phone. Choose Keep both or Phone only.',
                 value: _pcMic,
                 onChanged: _connected && !_audioBusy ? (v) {
                   apply(() => _pcMic = v);
@@ -1247,22 +1546,29 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const PadSection('Drivers'),
-              Text(DriverSetup.setupBlurb, style: TextStyle(color: p.secondary, height: 1.4, fontSize: 13)),
-              const SizedBox(height: 8),
-              Text(_driverReady ? 'Status: installed' : 'Status: not installed', style: TextStyle(fontWeight: FontWeight.w600, color: p.text)),
-              if (Platform.isWindows) Padding(padding: const EdgeInsets.only(top: 4), child: Text('ViGEmBus 1.22.0', style: TextStyle(color: p.secondary, fontSize: 12))),
-              const SizedBox(height: 12),
-              PadPrimary(
-                label: _working ? 'Installing…' : 'Install ${DriverSetup.osLabel} drivers again',
-                onPressed: _working
-                    ? null
-                    : () async {
-                        Navigator.pop(dialogContext);
-                        await _install();
-                      },
+              Text(
+                'Windows will ask before each install. You can add them one at a time, or all at once.',
+                style: TextStyle(color: p.secondary, height: 1.4, fontSize: 13),
               ),
+              const SizedBox(height: 12),
+              for (var i = 0; i < PadDrivers.all.length; i++) ...[
+                _driverTile(p, PadDrivers.all[i], onChanged: () => apply(() {})),
+                if (i != PadDrivers.all.length - 1) const SizedBox(height: 8),
+              ],
+              if (PadDrivers.all.any((d) => !_readyFor(d.id))) ...[
+                const SizedBox(height: 12),
+                PadGhost(
+                  label: _driversBusy ? 'Working…' : 'Install all',
+                  onPressed: _driversBusy
+                      ? null
+                      : () async {
+                          await _installAllDrivers();
+                          apply(() {});
+                        },
+                ),
+              ],
               if (_status.isNotEmpty) ...[
-                const SizedBox(height: 8),
+                const SizedBox(height: 10),
                 Text(_status, style: TextStyle(color: p.secondary, fontSize: 12, height: 1.4)),
               ],
             ],
@@ -1273,9 +1579,21 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
               const PadSection('About'),
               Text('Phone Pad', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: p.text)),
               const SizedBox(height: 4),
-              Text('Version 1.0.0', style: TextStyle(color: p.secondary)),
+              Text('Version 1.0.1', style: TextStyle(color: p.secondary)),
               const SizedBox(height: 12),
               Text('Use your phone as an Xbox controller on the same Wi-Fi. Games see a virtual Xbox 360 pad.', style: TextStyle(height: 1.4, color: p.secondary)),
+              const SizedBox(height: 16),
+              const PadSection('Uninstall'),
+              Text(
+                'Removes Phone Pad, the virtual Xbox driver, and the virtual audio cable, and puts your microphone back.',
+                style: TextStyle(color: p.secondary, height: 1.4, fontSize: 13),
+              ),
+              const SizedBox(height: 12),
+              PadGhost(
+                label: 'Uninstall Phone Pad',
+                icon: Icons.delete_outline,
+                onPressed: () => unawaited(_confirmUninstall()),
+              ),
             ],
           ),
       },

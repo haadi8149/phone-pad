@@ -44,6 +44,9 @@ class VoiceIo {
   int _cableWrite = 1920;
   int _cableIndex = 0;
   bool _playReady = false;
+  bool _cableRun = false;
+  double _cableFade = 0;
+  int _cableQuiet = 0;
   int _outTick = 0;
   final List<Pointer<WAVEHDR>> _cableHeaders = [];
   final List<Pointer<Uint8>> _cableBuffers = [];
@@ -52,7 +55,7 @@ class VoiceIo {
   final BytesBuilder _pending = BytesBuilder(copy: false);
   void Function(Uint8List pcm)? onMic;
 
-  bool get isOpen => _inHandle != null || _outHandle != null || _taps.isNotEmpty || _cableHandle != null;
+  bool get isOpen => _inHandle != null || _outHandle != null || _taps.isNotEmpty || _cableHandle != null || _cableRender != null;
   bool get hasCapture => _taps.isNotEmpty || _inHandle != null;
   bool get hasCable => _cableHandle != null || _cableRender != null;
 
@@ -65,7 +68,7 @@ class VoiceIo {
     if (playback) _openPlayback(avoidCable: true, prefer: playbackDevice);
     if (tapCable) _openCablePlayback();
     if (loopback || preferCable) {
-      _openLoopback();
+      _openLoopback(preferCable);
     }
     if (_taps.isEmpty && preferCable) {
       _openCapture(preferCable: true);
@@ -87,6 +90,7 @@ class VoiceIo {
       }
     }
     if (isOpen) {
+      if (_cableRender != null) _primeCableSilence();
       _timer = Timer.periodic(const Duration(milliseconds: 10), (_) => _pump());
     }
   }
@@ -124,50 +128,74 @@ class VoiceIo {
         return false;
       }
       final count = collection.getCount();
-      for (var i = 0; i < count; i++) {
-        final device = collection.item(i);
-        if (device == null) continue;
-        try {
-          final name = _deviceName(device).toLowerCase();
-          if (!name.contains('cable') || name.contains('16ch') || name.contains('output')) continue;
-          IAudioClient? client;
-          Pointer<WAVEFORMATEX>? mix;
+      final flags = <int>[0, 0x80000000 | 0x08000000];
+      final durations = <int>[2000000, 10000000, 0];
+      for (var pass = 0; pass < 2; pass++) {
+        for (var i = 0; i < count; i++) {
+          final device = collection.item(i);
+          if (device == null) continue;
           try {
-            client = device.activate<IAudioClient>(CLSCTX_ALL, null);
-            mix = client.getMixFormat();
-            client.initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, mix, null);
-            _cableMixRate = mix.ref.nSamplesPerSec == 0 ? 48000 : mix.ref.nSamplesPerSec;
-            _cableMixCh = mix.ref.nChannels == 0 ? 2 : mix.ref.nChannels;
-            _cableMixFloat = _mixIsFloat(mix);
-            _cableRate = _cableMixRate;
-            CoTaskMemFree(mix);
-            mix = null;
-            _cableRender = client.getService<IAudioRenderClient>();
-            _cableBufFrames = client.getBufferSize();
-            _cableFrame = (_cableRate * 2 * 20) ~/ 1000;
-            client.start();
-            _cableClient = client;
-            collection.release();
-            enumerator.release();
-            return true;
-          } catch (_) {
-            try {
-              client?.release();
-            } catch (_) {}
-            if (mix != null) {
-              try {
-                CoTaskMemFree(mix);
-              } catch (_) {}
+            final name = _deviceName(device).toLowerCase();
+            if (!PhoneSpeakers.isVirtual(name) || name.contains('16ch') || name.contains('16 ch') || name.contains('output')) continue;
+            if (pass == 0 && name.contains('16')) continue;
+            for (final duration in durations) {
+              for (final flag in flags) {
+                if (_tryCableClient(device, duration, flag)) {
+                  collection.release();
+                  enumerator.release();
+                  return true;
+                }
+              }
             }
+          } finally {
+            device.release();
           }
-        } finally {
-          device.release();
         }
       }
       collection.release();
       enumerator.release();
     } catch (_) {}
     return false;
+  }
+
+  bool _tryCableClient(IMMDevice device, int duration, int flag) {
+    IAudioClient? client;
+    Pointer<WAVEFORMATEX>? mix;
+    try {
+      client = device.activate<IAudioClient>(CLSCTX_ALL, null);
+      mix = client.getMixFormat();
+      client.initialize(AUDCLNT_SHAREMODE_SHARED, flag, duration, 0, mix, null);
+      _cableMixRate = mix.ref.nSamplesPerSec == 0 ? 48000 : mix.ref.nSamplesPerSec;
+      _cableMixCh = mix.ref.nChannels == 0 ? 2 : mix.ref.nChannels;
+      _cableMixFloat = _mixIsFloat(mix);
+      _cableRate = _cableMixRate;
+      CoTaskMemFree(mix);
+      mix = null;
+      _cableRender = client.getService<IAudioRenderClient>();
+      _cableBufFrames = client.getBufferSize();
+      _cableFrame = (_cableRate * 2 * 20) ~/ 1000;
+      try {
+        final volume = client.getService<ISimpleAudioVolume>();
+        volume.setMute(false, nullptr.cast());
+        volume.setMasterVolume(1.0, nullptr.cast());
+      } catch (_) {}
+      client.start();
+      _cableClient = client;
+      _primeCableSilence();
+      return true;
+    } catch (_) {
+      try {
+        client?.release();
+      } catch (_) {}
+      if (mix != null) {
+        try {
+          CoTaskMemFree(mix);
+        } catch (_) {}
+      }
+      _cableRender = null;
+      _cableClient = null;
+      return false;
+    }
   }
 
   bool _tryCable(int device, int rate, int channels) {
@@ -187,7 +215,7 @@ class VoiceIo {
     return false;
   }
 
-  void _openLoopback() {
+  void _openLoopback(bool cableOnly) {
     try {
       CoInitializeEx(COINIT_APARTMENTTHREADED);
     } catch (_) {}
@@ -200,7 +228,10 @@ class VoiceIo {
           final id = _deviceId(device);
           if (id.isEmpty || !seen.add(id)) return;
           final name = _deviceName(device);
-          if (PhoneSpeakers.isVirtual(name)) return;
+          final lower = name.toLowerCase();
+          if (PhoneSpeakers.isVirtual(name)) {
+            if (!cableOnly || lower.contains('16ch') || lower.contains('16 ch')) return;
+          }
           final tap = _tryLoop(device);
           if (tap != null) _taps.add(tap);
         } finally {
@@ -236,14 +267,14 @@ class VoiceIo {
     }
   }
 
-  String _deviceName(IMMDevice device) {
+  String _deviceProp(IMMDevice device, PROPERTYKEY pkey) {
     try {
       final store = device.openPropertyStore(STGM_READ);
       if (store == null) return '';
       try {
         final key = calloc<PROPERTYKEY>();
-        key.ref.fmtid = PKEY_Device_FriendlyName.fmtid;
-        key.ref.pid = PKEY_Device_FriendlyName.pid;
+        key.ref.fmtid = pkey.fmtid;
+        key.ref.pid = pkey.pid;
         final pv = store.getValue(key);
         try {
           final value = pv.ref.pwszVal;
@@ -260,6 +291,14 @@ class VoiceIo {
     } catch (_) {
       return '';
     }
+  }
+
+  String _deviceName(IMMDevice device) {
+    return [
+      _deviceProp(device, PKEY_Device_FriendlyName),
+      _deviceProp(device, PKEY_Device_DeviceDesc),
+      _deviceProp(device, PKEY_DeviceInterface_FriendlyName),
+    ].where((part) => part.isNotEmpty).join(' ');
   }
 
   _LoopTap? _tryLoop(IMMDevice device) {
@@ -441,9 +480,14 @@ class VoiceIo {
 
   void play(Uint8List pcm) {
     if (pcm.isEmpty) return;
-    _feedCable(pcm);
+    final even = pcm.length & ~1;
+    if (even < 2) return;
+    final aligned = (pcm.offsetInBytes == 0 && even == pcm.length)
+        ? pcm
+        : Uint8List.fromList(pcm.sublist(0, even));
+    _feedCable(aligned);
     if (_outHandle == null) return;
-    _pending.add(_resample(pcm, wireRate, _outRate));
+    _pending.add(_resample(aligned, wireRate, _outRate));
     if (!_playReady && _pending.length >= _outFrameBytes * 4) _playReady = true;
     if (_pending.length > _outFrameBytes * 20) {
       final extra = _pending.toBytes();
@@ -525,6 +569,9 @@ class VoiceIo {
     _pending.clear();
     _cablePending.clear();
     _playReady = false;
+    _cableRun = false;
+    _cableFade = 0;
+    _cableQuiet = 0;
     _outTick = 0;
   }
 
@@ -564,14 +611,43 @@ class VoiceIo {
     _cableBuffers.add(buffer);
   }
 
+  static const int _cablePreBytes = 48000 * 2 * 40 ~/ 1000; // 40ms
+  static const int _cableHoldBytes = 48000 * 2 * 20 ~/ 1000; // 20ms
+
   void _feedCable(Uint8List pcm) {
     if ((_cableHandle == null && _cableRender == null) || pcm.isEmpty) return;
-    _cablePending.add(_resample(pcm, wireRate, _cableRate));
-    if (_cablePending.length > _cableFrame * 12) {
+    final data = _cableRender != null ? pcm : _resample(pcm, wireRate, _cableRate);
+    _cablePending.add(data);
+    if (!_cableRun && _cablePending.length >= _cablePreBytes) _cableRun = true;
+    final cap = _cableRender != null ? wireRate : _cableFrame * 12;
+    if (_cablePending.length > cap) {
       final extra = _cablePending.toBytes();
       _cablePending.clear();
-      _cablePending.add(extra.sublist(extra.length - _cableFrame * 6));
+      _cablePending.add(extra.sublist(extra.length - cap ~/ 2));
     }
+  }
+
+  void _primeCableSilence() {
+    final client = _cableClient;
+    final render = _cableRender;
+    if (client == null || render == null || _cableBufFrames < 8) return;
+    try {
+      final padding = client.getCurrentPadding();
+      final keep = max(8, (_cableMixRate * 50) ~/ 1000);
+      var want = keep - padding;
+      if (want < 1) return;
+      final free = _cableBufFrames - padding;
+      if (want > free) want = free;
+      if (want < 1) return;
+      final ptr = render.getBuffer(want);
+      if (ptr.address == 0) return;
+      if (_cableMixFloat) {
+        ptr.cast<Float>().asTypedList(want * _cableMixCh).fillRange(0, want * _cableMixCh, 0);
+      } else {
+        ptr.asTypedList(want * _cableMixCh * 2).fillRange(0, want * _cableMixCh * 2, 0);
+      }
+      render.releaseBuffer(want, 0);
+    } catch (_) {}
   }
 
   void _pump() {
@@ -636,48 +712,87 @@ class VoiceIo {
   void _pumpCableWasapi() {
     final client = _cableClient;
     final render = _cableRender;
-    if (client == null || render == null) return;
-    if (_cablePending.length < 4) return;
+    if (client == null || render == null || _cableBufFrames < 8) return;
     try {
       final padding = client.getCurrentPadding();
       final free = _cableBufFrames - padding;
-      if (free < 8) return;
-      final bytes = _cablePending.toBytes();
-      final srcFrames = bytes.length ~/ 2;
-      var outFrames = (srcFrames * _cableMixRate / _cableRate).floor();
-      if (outFrames > free) outFrames = free;
-      if (outFrames < 1) return;
-      final srcNeed = max(1, (outFrames * _cableRate / _cableMixRate).ceil());
-      final takeSrc = min(srcFrames, srcNeed);
-      final ptr = render.getBuffer(outFrames);
+      final keep = max(8, (_cableMixRate * 50) ~/ 1000);
+      final slice = max(1, (_cableMixRate * 20) ~/ 1000);
+      var want = keep - padding;
+      if (want < 1) return;
+      if (want > free) want = free;
+      if (want > slice) want = slice;
+      if (want < 1) return;
+      final ptr = render.getBuffer(want);
       if (ptr.address == 0) return;
+      final bytes = _cablePending.isEmpty ? Uint8List(0) : _cablePending.toBytes();
+      final srcFrames = bytes.length ~/ 2;
+      if (!_cableRun && srcFrames * 2 >= _cablePreBytes) _cableRun = true;
+      final hold = _cableHoldBytes ~/ 2;
+      var takeSrc = 0;
+      if (_cableRun) {
+        takeSrc = max(0, srcFrames - hold);
+        final need = max(1, (want * wireRate) ~/ _cableMixRate);
+        if (takeSrc > need) takeSrc = need;
+      }
+      final fadeStep = 1.0 / max(1, (_cableMixRate * 0.012).round());
+      final ch = _cableMixCh;
       if (_cableMixFloat) {
-        final floats = ptr.cast<Float>();
-        for (var i = 0; i < outFrames; i++) {
-          final src = i * _cableRate / _cableMixRate;
-          final i0 = min(takeSrc - 1, src.floor());
-          final s0 = bytes[i0 * 2] | (bytes[i0 * 2 + 1] << 8);
-          final sample = (s0 >= 0x8000 ? s0 - 0x10000 : s0) / 32768.0;
-          for (var c = 0; c < _cableMixCh; c++) {
-            floats[i * _cableMixCh + c] = sample;
+        final floats = ptr.cast<Float>().asTypedList(want * ch);
+        floats.fillRange(0, floats.length, 0);
+        for (var i = 0; i < want; i++) {
+          final i0 = (i * wireRate) ~/ _cableMixRate;
+          var sample = 0.0;
+          if (i0 < takeSrc) {
+            final s0 = bytes[i0 * 2] | (bytes[i0 * 2 + 1] << 8);
+            sample = (s0 >= 0x8000 ? s0 - 0x10000 : s0) / 32768.0;
+            _cableFade = min(1.0, _cableFade + fadeStep);
+            sample *= _cableFade;
+          } else {
+            _cableFade = max(0.0, _cableFade - fadeStep);
           }
+          if (sample == 0) continue;
+          final base = i * ch;
+          floats[base] = sample;
+          if (ch > 1) floats[base + 1] = sample;
         }
       } else {
-        for (var i = 0; i < outFrames; i++) {
-          final src = i * _cableRate / _cableMixRate;
-          final i0 = min(takeSrc - 1, src.floor());
-          final b0 = bytes[i0 * 2];
-          final b1 = bytes[i0 * 2 + 1];
-          for (var c = 0; c < _cableMixCh; c++) {
-            ptr[i * _cableMixCh * 2 + c * 2] = b0;
-            ptr[i * _cableMixCh * 2 + c * 2 + 1] = b1;
+        final out = ptr.asTypedList(want * ch * 2);
+        out.fillRange(0, out.length, 0);
+        for (var i = 0; i < want; i++) {
+          final i0 = (i * wireRate) ~/ _cableMixRate;
+          if (i0 >= takeSrc) {
+            _cableFade = max(0.0, _cableFade - fadeStep);
+            continue;
+          }
+          _cableFade = min(1.0, _cableFade + fadeStep);
+          var s0 = bytes[i0 * 2] | (bytes[i0 * 2 + 1] << 8);
+          if (s0 >= 0x8000) s0 -= 0x10000;
+          final scaled = (s0 * _cableFade).round().clamp(-32768, 32767) & 0xFFFF;
+          final b0 = scaled & 0xFF;
+          final b1 = (scaled >> 8) & 0xFF;
+          final base = i * ch * 2;
+          out[base] = b0;
+          out[base + 1] = b1;
+          if (ch > 1) {
+            out[base + 2] = b0;
+            out[base + 3] = b1;
           }
         }
       }
-      render.releaseBuffer(outFrames, 0);
-      final consumed = min(bytes.length, takeSrc * 2);
-      _cablePending.clear();
-      if (bytes.length > consumed) _cablePending.add(bytes.sublist(consumed));
+      render.releaseBuffer(want, 0);
+      if (takeSrc > 0) {
+        _cableQuiet = 0;
+        _cablePending.clear();
+        final take = min(bytes.length, takeSrc * 2);
+        if (bytes.length > take) _cablePending.add(bytes.sublist(take));
+      } else {
+        _cableQuiet++;
+        if (_cableQuiet > 10) {
+          _cableRun = false;
+          _cableFade = 0;
+        }
+      }
     } catch (_) {}
   }
 
@@ -712,6 +827,7 @@ class VoiceIo {
             builder.add(_resample(_loopToMono(raw, tap), tap.rate, wireRate));
           }
           capture.releaseBuffer(count);
+          if (builder.length >= 1920) break;
         } finally {
           calloc.free(data);
           calloc.free(nframes);
@@ -746,12 +862,13 @@ class VoiceIo {
       final frames = floats.length ~/ tap.channels;
       if (frames <= 0) return Uint8List(0);
       final mono = Int16List(frames);
+      final ch = min(2, tap.channels);
       for (var i = 0; i < frames; i++) {
         var sum = 0.0;
-        for (var c = 0; c < tap.channels; c++) {
+        for (var c = 0; c < ch; c++) {
           sum += floats[i * tap.channels + c];
         }
-        mono[i] = ((sum / tap.channels) * 32767 * 1.35).clamp(-32768, 32767).round();
+        mono[i] = ((sum / ch) * 32767).clamp(-32768, 32767).round();
       }
       return Uint8List.view(mono.buffer, mono.offsetInBytes, mono.length * 2);
     }

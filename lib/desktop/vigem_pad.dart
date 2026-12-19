@@ -76,20 +76,31 @@ class VigemPad {
   }
 
   void update(PadFrame frame) {
+    if (_client == null || _target == null) return;
+    if (_send(frame) == _ok) return;
+    unplug();
+    plug();
+    _send(frame);
+  }
+
+  int _send(PadFrame frame) {
     final client = _client;
     final target = _target;
-    if (client == null || target == null) return;
+    if (client == null || target == null) return _ok;
     final report = calloc<XusbReport>();
-    report.ref
-      ..wButtons = _buttons(frame.buttons)
-      ..bLeftTrigger = (frame.lt.clamp(0, 1) * 255).round()
-      ..bRightTrigger = (frame.rt.clamp(0, 1) * 255).round()
-      ..sThumbLX = _axis(frame.lx)
-      ..sThumbLY = _axis(frame.ly)
-      ..sThumbRX = _axis(frame.rx)
-      ..sThumbRY = _axis(-frame.ry);
-    _update(client, target, report);
-    calloc.free(report);
+    try {
+      report.ref
+        ..wButtons = _buttons(frame.buttons)
+        ..bLeftTrigger = (frame.lt.clamp(0, 1) * 255).round()
+        ..bRightTrigger = (frame.rt.clamp(0, 1) * 255).round()
+        ..sThumbLX = _axis(frame.lx)
+        ..sThumbLY = _axis(frame.ly)
+        ..sThumbRX = _axis(frame.rx)
+        ..sThumbRY = _axis(-frame.ry);
+      return _update(client, target, report);
+    } finally {
+      calloc.free(report);
+    }
   }
 
   void unplug() {
@@ -172,16 +183,47 @@ class DriverSetup {
 
   static File get dllFile => File('${folder.path}${Platform.isWindows ? '\\' : '/'}ViGEmClient.dll');
 
+  static Future<String> _busStatus() async {
+    final result = await Process.run('sc', ['query', 'ViGEmBus']);
+    return '${result.stdout}\n${result.stderr}';
+  }
+
+  static bool _busPresent(String text) => text.contains('ViGEmBus') && !text.contains('1060');
+
   static Future<bool> driverInstalled() async {
     if (Platform.isWindows) {
-      final result = await Process.run('sc', ['query', 'ViGEmBus']);
-      final text = '${result.stdout}\n${result.stderr}';
-      return text.contains('ViGEmBus') && !text.contains('1060') && dllFile.existsSync();
+      if (!_busPresent(await _busStatus()) || !dllFile.existsSync()) return false;
+      if ((await _busStatus()).contains('RUNNING')) return true;
+      await Process.run('sc', ['start', 'ViGEmBus']);
+      return (await _busStatus()).contains('RUNNING');
     }
     if (Platform.isLinux) {
       return File('/dev/uinput').existsSync();
     }
     return folder.existsSync();
+  }
+
+  static Future<void> ensureClientLibrary() async {
+    await folder.create(recursive: true);
+    if (!Platform.isWindows) return;
+    await _useBundled(dllFile, 'ViGEmClient.dll');
+    if (_validLibrary(dllFile)) return;
+    await _download(clientUrl, dllFile);
+    if (!_validLibrary(dllFile)) {
+      if (dllFile.existsSync()) await dllFile.delete();
+      throw StateError('Could not prepare the controller library. You can skip this and add it later in Settings.');
+    }
+  }
+
+  static bool _validLibrary(File file) {
+    if (!file.existsSync() || file.lengthSync() < 50000) return false;
+    final header = file.openSync();
+    try {
+      final bytes = header.readSync(2);
+      return bytes.length == 2 && bytes[0] == 0x4D && bytes[1] == 0x5A;
+    } finally {
+      header.closeSync();
+    }
   }
 
   static Future<void> downloadRequirements(void Function(String) onStatus) async {
@@ -199,20 +241,34 @@ class DriverSetup {
     onStatus('macOS is ready. No extra kernel driver is required.');
   }
 
-  static Future<void> _installWindows(void Function(String) onStatus) async {
-    if (!dllFile.existsSync() || dllFile.lengthSync() < 50000) {
-      onStatus('Downloading the controller library…');
-      await _download(clientUrl, dllFile);
-      final header = await dllFile.openRead(0, 2).fold<List<int>>([], (a, b) => a..addAll(b));
-      if (dllFile.lengthSync() < 50000 || header.length < 2 || header[0] != 0x4D || header[1] != 0x5A) {
-        await dllFile.delete();
-        throw StateError('The controller library download was incomplete');
-      }
+  static File? _bundled(String name) {
+    final dir = File(Platform.resolvedExecutable).parent.path;
+    for (final path in ['$dir\\setup\\$name', '$dir\\$name']) {
+      final file = File(path);
+      if (file.existsSync() && file.lengthSync() > 50000) return file;
     }
+    return null;
+  }
+
+  static Future<void> _useBundled(File dest, String name) async {
+    final bundled = _bundled(name);
+    if (bundled == null) return;
+    dest.parent.createSync(recursive: true);
+    if (!dest.existsSync() || dest.lengthSync() != bundled.lengthSync()) {
+      await bundled.copy(dest.path);
+    }
+  }
+
+  static Future<void> _installWindows(void Function(String) onStatus) async {
+    await folder.create(recursive: true);
+    onStatus('Preparing the controller library…');
+    await ensureClientLibrary();
     if (!await driverInstalled()) {
-      onStatus('Downloading the controller driver…');
+      onStatus('Preparing the controller driver…');
       final exe = File('${folder.path}\\ViGEmBusSetup.exe');
+      await _useBundled(exe, 'ViGEmBusSetup.exe');
       if (!exe.existsSync() || exe.lengthSync() < 100000) {
+        onStatus('Downloading the controller driver…');
         await _download(busUrl, exe);
       }
       onStatus('Windows will ask to install the driver. Approve it.');

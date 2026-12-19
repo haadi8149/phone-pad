@@ -1,22 +1,41 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import '../pad_state.dart';
+import 'mic_bridge.dart';
 
 class LanAdapter {
   final String name;
   final String ip;
   const LanAdapter(this.name, this.ip);
 
+  String get _norm => name.toLowerCase().replaceAll(RegExp(r'[\u2010\u2011\u2012\u2013\u2014\u2212]'), '-');
+
   bool get isWifi {
-    final n = name.toLowerCase();
+    final n = _norm;
     return n.contains('wi-fi') || n.contains('wifi') || n.contains('wlan') || n.contains('wireless');
   }
 
   bool get isVirtual {
-    final n = name.toLowerCase();
-    return n.contains('vethernet') || n.contains('virtual') || n.contains('wsl') || n.contains('hyper-v');
+    final n = _norm;
+    if (ip.startsWith('192.168.56.') || ip.startsWith('192.168.122.')) return true;
+    return n.contains('vethernet') ||
+        n.contains('virtual') ||
+        n.contains('vbox') ||
+        n.contains('virtualbox') ||
+        n.contains('vmware') ||
+        n.contains('host-only') ||
+        n.contains('wsl') ||
+        n.contains('hyper-v') ||
+        n.contains('bluetooth') ||
+        n.contains('tunnel') ||
+        n.contains('vpn') ||
+        n.contains('tailscale') ||
+        n.contains('zerotier') ||
+        n.contains('docker') ||
+        n.contains('loopback');
   }
 
   String get label {
@@ -29,7 +48,7 @@ class LanAdapter {
 
 class PadHost {
   HttpServer? _server;
-  HttpServer? _secure;
+  final MicBridge _bridge = MicBridge();
   WebSocket? _socket;
   String advertiseIp = '';
   bool browserOnly = false;
@@ -47,7 +66,6 @@ class PadHost {
 
   bool get connected => _socket != null;
   int get httpPort => _server?.port ?? 8080;
-  int get httpsPort => _secure?.port ?? 8443;
 
   void disconnectPhone() {
     _socket?.close();
@@ -55,8 +73,11 @@ class PadHost {
 
   Future<String> start() async {
     final adapters = await listAdapters();
-    if (advertiseIp.isEmpty) {
-      advertiseIp = (adapters.where((a) => a.isWifi).followedBy(adapters)).firstOrNull?.ip ?? '127.0.0.1';
+    if (advertiseIp.isEmpty || adapters.any((a) => a.ip == advertiseIp && a.isVirtual)) {
+      advertiseIp = adapters.where((a) => a.isWifi && !a.isVirtual).firstOrNull?.ip ??
+          adapters.where((a) => !a.isVirtual).firstOrNull?.ip ??
+          adapters.firstOrNull?.ip ??
+          '127.0.0.1';
     }
     if (_server != null) return joinUrl;
     HttpServer? server;
@@ -71,76 +92,10 @@ class PadHost {
     if (server == null) {
       throw StateError('Another Phone Pad window is still using the connection. Close it, then press Finish.');
     }
-    final bound = server;
-    _server = bound;
-    bound.listen(_serve);
-    try {
-      final tls = await _tlsContext([for (final adapter in adapters) adapter.ip]);
-      if (tls != null) {
-        for (var port = 8443; port < 8450; port++) {
-          try {
-            _secure = await HttpServer.bindSecure(InternetAddress.anyIPv4, port, tls);
-            break;
-          } on SocketException {
-            _secure = null;
-          }
-        }
-        _secure?.listen(_serve);
-      }
-    } catch (_) {}
+    _server = server;
+    server.listen(_serve);
+    unawaited(_bridge.start());
     return joinUrl;
-  }
-
-  Future<SecurityContext?> _tlsContext(List<String> adapterIps) async {
-    try {
-      final root = Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path;
-      final dir = Directory('$root\\PhonePad');
-      dir.createSync(recursive: true);
-      final pfx = File('${dir.path}\\phonepad.pfx');
-      final stamp = File('${dir.path}\\phonepad.ip');
-      final unique = <String>{...adapterIps, advertiseIp, '127.0.0.1'}.where((ip) => ip.isNotEmpty).toList()
-        ..sort();
-      final mark = unique.join(',');
-      final sanParts = unique.map((ip) => 'IPAddress=$ip').join('&');
-      final need = !pfx.existsSync() || !stamp.existsSync() || stamp.readAsStringSync().trim() != mark;
-      if (need) {
-        try {
-          if (pfx.existsSync()) pfx.deleteSync();
-        } catch (_) {}
-        final script = File('${dir.path}\\makecert.ps1');
-        final out = pfx.path.replaceAll('\\', '/');
-        script.writeAsStringSync('''
-\$ErrorActionPreference = 'Stop'
-\$out = '$out'
-Get-ChildItem Cert:\\CurrentUser\\My -ErrorAction SilentlyContinue | Where-Object { \$_.FriendlyName -eq 'PhonePad' } | Remove-Item -Force -ErrorAction SilentlyContinue
-\$cert = \$null
-try {
-  \$san = "2.5.29.17={text}$sanParts&DNSName=localhost"
-  \$cert = New-SelfSignedCertificate -Subject "CN=PhonePad" -TextExtension @(\$san) -CertStoreLocation "Cert:\\CurrentUser\\My" -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(5) -NotBefore ((Get-Date).AddDays(-1)) -FriendlyName PhonePad -HashAlgorithm SHA256 -KeyLength 2048
-} catch {
-  \$cert = New-SelfSignedCertificate -Subject "CN=PhonePad" -DnsName ${unique.map((ip) => '"$ip"').join(',')},"localhost" -CertStoreLocation "Cert:\\CurrentUser\\My" -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(5) -FriendlyName PhonePad -HashAlgorithm SHA256 -KeyLength 2048
-}
-\$pwd = ConvertTo-SecureString "phonepad" -AsPlainText -Force
-Export-PfxCertificate -Cert \$cert -FilePath \$out -Password \$pwd | Out-Null
-''');
-        await Process.run('powershell', [
-          '-NoProfile',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-File',
-          script.path,
-        ]);
-        if (pfx.existsSync()) stamp.writeAsStringSync(mark);
-      }
-      if (!pfx.existsSync()) return null;
-      final ctx = SecurityContext();
-      final bytes = pfx.readAsBytesSync();
-      ctx.useCertificateChainBytes(bytes, password: 'phonepad');
-      ctx.usePrivateKeyBytes(bytes, password: 'phonepad');
-      return ctx;
-    } catch (_) {
-      return null;
-    }
   }
 
   File? _partFile(String name) {
@@ -180,6 +135,13 @@ Export-PfxCertificate -Cert \$cert -FilePath \$out -Password \$pwd | Out-Null
   }
 
   Future<void> _serve(HttpRequest request) async {
+      if (request.uri.path == '/mic-origin') {
+        request.response.headers.contentType = ContentType.json;
+        request.response.headers.set('Cache-Control', 'no-store');
+        request.response.write(jsonEncode({'url': _bridge.origin}));
+        await request.response.close();
+        return;
+      }
       if (request.uri.path.startsWith('/parts/')) {
         await _servePart(request);
         return;
@@ -231,15 +193,16 @@ Export-PfxCertificate -Cert \$cert -FilePath \$out -Password \$pwd | Out-Null
       await request.response.close();
   }
 
-  static const assetVersion = '29';
+  static const assetVersion = '35';
 
   String get joinUrl {
-    final secure = _secure;
-    if (secure != null) {
-      return 'https://$advertiseIp:${secure.port}/play?v=$assetVersion';
-    }
     final port = _server?.port ?? 8080;
     return 'http://$advertiseIp:$port/play?v=$assetVersion';
+  }
+
+  String get appJoinUrl {
+    final port = _server?.port ?? 8080;
+    return 'phonepad://connect?host=$advertiseIp&port=$port';
   }
 
   static Future<List<LanAdapter>> listAdapters() async {
@@ -298,9 +261,8 @@ Export-PfxCertificate -Cert \$cert -FilePath \$out -Password \$pwd | Out-Null
     await _socket?.close();
     _socket = null;
     await _server?.close(force: true);
-    await _secure?.close(force: true);
+    await _bridge.close();
     _server = null;
-    _secure = null;
   }
 
   void _drop(WebSocket socket) {
@@ -308,6 +270,10 @@ Export-PfxCertificate -Cert \$cert -FilePath \$out -Password \$pwd | Out-Null
     if (_socket != socket) return;
     _socket = null;
     onConnection(false);
+  }
+
+  void sendGyroRecenter() {
+    _sendText(jsonEncode({'op': 'gyro', 'recenter': true}));
   }
 
   void _sendText(String text) {
@@ -368,8 +334,11 @@ const String _playPage = r'''
     border: 1px solid var(--border);
   }
   .chip.on { background: #ececec; color: #111; border-color: #d8d8de; }
-  .extras { position: absolute; left: 50%; top: max(2px, var(--safe-t)); transform: translateX(-50%); z-index: 8; display: flex; gap: 5px; padding: 2px 5px; border-radius: 999px; background: rgba(12,13,17,.75); border: 1px solid var(--border); }
-  .extras button { width: 24px; height: 24px; border-radius: 999px; }
+  .dock { position: absolute; left: 0; right: 0; bottom: max(4px, var(--safe-b)); z-index: 9; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .extras { display: none; gap: 6px; padding: 6px 8px; border-radius: 16px; background: rgba(12,13,17,.92); border: 1px solid var(--border); }
+  .dock.open .extras { display: flex; }
+  .extras button { width: 32px; height: 32px; border-radius: 999px; }
+  .menu-tab { height: 28px; padding: 0 14px; border-radius: 999px; background: rgba(20,22,28,.92); border: 1px solid var(--border); color: var(--ink); font-size: 12px; font-weight: 700; }
   .pad {
     position: absolute;
     left: 50%; top: 50%;
@@ -428,57 +397,117 @@ const String _playPage = r'''
   .b { left: 82.5%; top: 30.1%; width: 9.5%; height: 9.5%; }
   .a { left: 76.2%; top: 39.4%; width: 9.5%; height: 9.5%; }
   #status {
-    position: absolute; left: 50%; bottom: 3px; transform: translateX(-50%); z-index: 8; pointer-events: none;
-    font-size: 9px; font-weight: 650; letter-spacing: .1em; text-transform: uppercase;
+    display: none; pointer-events: none;
+    font-size: 10px; font-weight: 650; letter-spacing: .08em; text-transform: uppercase;
     color: #34c759;
   }
-  #turn { display: none; }
+  .dock.open #status { display: block; }
+  .turn {
+    position: fixed; inset: 0; z-index: 40;
+    display: none; flex-direction: column; align-items: center; justify-content: center;
+    gap: 8px; padding: 32px; text-align: center;
+    background: radial-gradient(120% 80% at 50% 30%, #1a1e28 0%, #0c0d11 55%);
+  }
+  .turn.show { display: flex; }
+  body.locked .scene { visibility: hidden; }
+  .phone-stage { width: 140px; height: 140px; display: grid; place-items: center; margin-bottom: 8px; }
+  .phone {
+    width: 48px; height: 84px; border: 3px solid #f5f5f7; border-radius: 14px;
+    position: relative; box-shadow: 0 16px 40px rgba(0,0,0,.45);
+    animation: turn-phone 2.2s ease-in-out infinite;
+  }
+  .phone-screen {
+    position: absolute; inset: 10px 7px 14px; border-radius: 5px;
+    background: linear-gradient(160deg, #3a4254, #12151c);
+  }
+  .phone:after {
+    content: ""; position: absolute; left: 50%; bottom: 5px; width: 16px; height: 3px;
+    border-radius: 2px; background: #f5f5f7; transform: translateX(-50%);
+  }
+  @keyframes turn-phone {
+    0%, 18% { transform: rotate(0deg); }
+    48%, 100% { transform: rotate(-90deg); }
+  }
+  .turn h1 { margin: 12px 0 0; font-size: 28px; letter-spacing: -.6px; font-weight: 700; }
+  .turn p { margin: 0; max-width: 260px; color: var(--muted); font-size: 16px; line-height: 1.45; }
 </style>
 </head><body>
-<div id="turn">Turn your iPhone sideways for the best layout</div>
+<div id="turn" class="turn">
+  <div class="phone-stage" aria-hidden="true"><div class="phone"><div class="phone-screen"></div></div></div>
+  <h1>Turn your phone sideways</h1>
+  <p>The controller fills the screen once the phone is landscape.</p>
+</div>
 <div class="scene">
-  <div class="extras">
-    <button id="tilt" class="chip" type="button" title="Tilt"><span class="material-symbols-outlined">screen_rotation</span></button>
-    <button id="mic" class="chip" type="button" title="Mic"><span class="material-symbols-outlined">mic</span></button>
-    <button id="pcmic" class="chip" type="button" title="PC audio"><span class="material-symbols-outlined">headphones</span></button>
+  <div class="dock" id="dock">
+    <span id="status">Connecting…</span>
+    <div class="extras">
+      <button id="tilt" class="chip" type="button" title="Tilt"><span class="material-symbols-outlined">screen_rotation</span></button>
+      <button id="recenter" class="chip" type="button" title="Recenter gyro"><span class="material-symbols-outlined">filter_center_focus</span></button>
+      <button id="mic" class="chip" type="button" title="Mic"><span class="material-symbols-outlined">mic</span></button>
+      <button id="pcmic" class="chip" type="button" title="PC audio"><span class="material-symbols-outlined">headphones</span></button>
+    </div>
+    <button id="padmenu" class="menu-tab" type="button">Menu</button>
   </div>
   <div class="pad">
-    <img class="shell" src="/parts/shell.png?v=29" alt="">
-    <button class="grip lt" data-bit="256"><img src="/parts/lt.png?v=29" alt=""></button>
-    <button class="grip lb" data-bit="512"><img src="/parts/lb.png?v=29" alt=""></button>
-    <button class="grip rt" data-bit="2048"><img src="/parts/rt.png?v=29" alt=""></button>
-    <button class="grip rb" data-bit="1024"><img src="/parts/rb.png?v=29" alt=""></button>
-    <div class="stick" id="ls"><img class="ring" src="/parts/ring.png?v=29" alt=""><img class="knob" src="/parts/stick_cap.png?v=29" alt=""></div>
-    <div class="stick" id="rs"><img class="ring" src="/parts/ring.png?v=29" alt=""><img class="knob" src="/parts/stick_cap.png?v=29" alt=""></div>
+    <img class="shell" src="/parts/shell.png?v=30" alt="">
+    <button class="grip lt" data-bit="256"><img src="/parts/lt.png?v=30" alt=""></button>
+    <button class="grip lb" data-bit="512"><img src="/parts/lb.png?v=30" alt=""></button>
+    <button class="grip rt" data-bit="2048"><img src="/parts/rt.png?v=30" alt=""></button>
+    <button class="grip rb" data-bit="1024"><img src="/parts/rb.png?v=30" alt=""></button>
+    <div class="stick" id="ls"><img class="ring" src="/parts/ring.png?v=30" alt=""><img class="knob" src="/parts/stick_cap.png?v=30" alt=""></div>
+    <div class="stick" id="rs"><img class="ring" src="/parts/ring.png?v=30" alt=""><img class="knob" src="/parts/stick_cap.png?v=30" alt=""></div>
     <div class="piece dpad">
-      <img src="/parts/dpad.png?v=29" alt="">
+      <img src="/parts/dpad.png?v=30" alt="">
       <button class="n" data-bit="16"></button>
       <button class="w" data-bit="64"></button>
       <button class="e" data-bit="32"></button>
       <button class="s" data-bit="128"></button>
     </div>
-    <button class="piece view" data-bit="4096"><img src="/parts/view_btn.png?v=29" alt=""></button>
-    <button class="piece menu" data-bit="8192"><img src="/parts/menu_btn.png?v=29" alt=""></button>
-    <img class="piece share" src="/parts/share.png?v=29" alt="">
-    <button class="piece y" data-bit="8"><img src="/parts/btn_y.png?v=29" alt=""></button>
-    <button class="piece x" data-bit="4"><img src="/parts/btn_x.png?v=29" alt=""></button>
-    <button class="piece b" data-bit="2"><img src="/parts/btn_b.png?v=29" alt=""></button>
-    <button class="piece a" data-bit="1"><img src="/parts/btn_a.png?v=29" alt=""></button>
+    <button class="piece view" data-bit="4096"><img src="/parts/view_btn.png?v=30" alt=""></button>
+    <button class="piece menu" data-bit="8192"><img src="/parts/menu_btn.png?v=30" alt=""></button>
+    <img class="piece share" src="/parts/share.png?v=30" alt="">
+    <button class="piece y" data-bit="8"><img src="/parts/btn_y.png?v=30" alt=""></button>
+    <button class="piece x" data-bit="4"><img src="/parts/btn_x.png?v=30" alt=""></button>
+    <button class="piece b" data-bit="2"><img src="/parts/btn_b.png?v=30" alt=""></button>
+    <button class="piece a" data-bit="1"><img src="/parts/btn_a.png?v=30" alt=""></button>
   </div>
-  <span id="status">Connecting…</span>
   <audio id="keep" playsinline webkit-playsinline loop></audio>
 </div>
 <script>
+const turn = document.getElementById('turn');
+function syncTurn() {
+  const narrow = Math.min(window.innerWidth, window.innerHeight) < 820;
+  const portrait = window.innerHeight > window.innerWidth;
+  const show = narrow && portrait;
+  turn.classList.toggle('show', show);
+  document.body.classList.toggle('locked', show);
+}
+syncTurn();
+window.addEventListener('resize', syncTurn);
+window.addEventListener('orientationchange', () => setTimeout(syncTurn, 60));
 
 const bits = new Set();
 const axes = { lx: 0, ly: 0, rx: 0, ry: 0 };
-let tiltOn = false, phoneMic = false, pcMic = false, invertLook = false, lookSens = 1.15, moveSens = 1, gamma = 0, beta = 0, audioReady = false;
+let tiltOn = false, phoneMic = false, pcMic = false, invertLook = false, lookSens = 1.15, moveSens = 1, gamma = 0, beta = 0, gyro0g = 0, gyro0b = 0, audioReady = false;
 const queued = [];
-const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
-ws.binaryType = 'arraybuffer';
+const wsTarget = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+const ws = { readyState: 0, binaryType: 'arraybuffer', send() {}, close() {}, _live: null };
+function connectPad() {
+  if (ws._live) return;
+  const live = new WebSocket(wsTarget);
+  ws._live = live;
+  live.binaryType = 'arraybuffer';
+  live.onopen = (event) => { if (ws.onopen) ws.onopen(event); };
+  live.onclose = (event) => { if (ws.onclose) ws.onclose(event); };
+  live.onmessage = (event) => { if (ws.onmessage) ws.onmessage(event); };
+  live.onerror = (event) => { if (ws.onerror) ws.onerror(event); };
+  ws.send = (data) => { if (live.readyState === 1) live.send(data); };
+  ws.close = () => live.close();
+  Object.defineProperty(ws, 'readyState', { get() { return live.readyState; }, configurable: true });
+}
 const status = document.getElementById('status');
 const ctx = new (window.AudioContext || window.webkitAudioContext)();
-let micNode, micStream, micGain, wantMic = false, micFifo = new Int16Array(0);
+let micNode, micStream, micGain, wantMic = false, micArmed = false, micFifo = new Int16Array(0);
 let pcBuf = new Float32Array(0), pcProc = null, pcAlive = null, heardPc = false;
 const keep = document.getElementById('keep');
 function silentWav() {
@@ -569,6 +598,7 @@ function stopPhoneMic() {
   micStream && micStream.getTracks().forEach((t) => t.stop());
   micNode = null; micGain = null; micStream = null;
   micFifo = new Int16Array(0);
+  micArmed = false;
 }
 async function openMicStream() {
   const tries = [
@@ -585,10 +615,9 @@ async function openMicStream() {
 async function startPhoneMic() {
   wantMic = true;
   if (micStream) return;
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    status.textContent = window.isSecureContext
-      ? 'Mic unavailable on this browser'
-      : 'Rescan the QR (it must show a lock). Then tap Mic and Allow';
+  if (askMicFrame(true)) return;
+  if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    status.textContent = 'Tap Mic and choose Allow';
     return;
   }
   try {
@@ -601,13 +630,14 @@ async function startPhoneMic() {
     source.connect(micNode);
     micNode.connect(micGain);
     micGain.connect(ctx.destination);
+    status.textContent = 'Mic on';
     micNode.onaudioprocess = (e) => {
       if (!phoneMic || ws.readyState !== 1) return;
       const input = e.inputBuffer.getChannelData(0);
       const from = ctx.sampleRate, to = 48000;
       const count = Math.max(1, Math.round(input.length * to / from));
       const pcm = new Int16Array(count);
-      const amp = 1.6;
+      const amp = 1.15;
       for (let i = 0; i < count; i++) {
         const src = i * from / to;
         const i0 = Math.min(input.length - 1, Math.floor(src));
@@ -621,6 +651,10 @@ async function startPhoneMic() {
       merged.set(micFifo);
       merged.set(pcm, micFifo.length);
       micFifo = merged;
+      if (!micArmed) {
+        if (micFifo.length < 1920) return;
+        micArmed = true;
+      }
       const frame = 960;
       while (micFifo.length >= frame) {
         const slice = micFifo.subarray(0, frame);
@@ -633,10 +667,17 @@ async function startPhoneMic() {
     };
   } catch (err) {
     micStream = null;
-    status.textContent = 'Tap Mic and Allow';
+    const name = err && err.name ? err.name : '';
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      status.textContent = 'Mic blocked. Tap the lock in the address bar, allow the microphone, then tap Mic again.';
+    } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+      status.textContent = 'This phone has no microphone the browser can use.';
+    } else {
+      status.textContent = 'Mic did not start. Tap Mic and choose Allow.';
+    }
   }
 }
-ws.onopen = () => status.textContent = 'Connected';
+ws.onopen = () => status.textContent = micStream ? 'Mic on' : 'Connected';
 ws.onclose = () => status.textContent = 'Disconnected';
 ws.onmessage = (ev) => {
   if (typeof ev.data === 'string') {
@@ -652,6 +693,7 @@ ws.onmessage = (ev) => {
       if (pcMic) unlockAudio();
       if (phoneMic) { wantMic = true; startPhoneMic(); } else stopPhoneMic();
     }
+    if (msg.op === 'gyro' && msg.recenter) recenterGyro();
     return;
   }
   unlockAudio();
@@ -675,7 +717,7 @@ function sendPad() {
   let b = 0; bits.forEach((bit) => b |= bit);
   let move = shape(axes.lx, axes.ly, 0.08, 1.08);
   const look = shape(axes.rx, axes.ry, 0.06, 1.15);
-  if (tiltOn) { move.x = Math.max(-1, Math.min(1, move.x + gamma / 28)); move.y = Math.max(-1, Math.min(1, move.y - (beta - 20) / 28)); }
+  if (tiltOn) { move.x = Math.max(-1, Math.min(1, move.x + (gamma - gyro0g) / 28)); move.y = Math.max(-1, Math.min(1, move.y - (beta - gyro0b) / 28)); }
   lxF = Math.max(-1, Math.min(1, move.x * moveSens));
   lyF = Math.max(-1, Math.min(1, move.y * moveSens));
   rxF = Math.max(-1, Math.min(1, look.x * lookSens));
@@ -684,33 +726,122 @@ function sendPad() {
 }
 setInterval(sendPad, 8);
 function sendCfg() { if (ws.readyState === 1) ws.send(JSON.stringify({ op: 'cfg', phoneMic, pcMic })); }
+function recenterGyro() {
+  gyro0g = gamma;
+  gyro0b = beta;
+  status.textContent = 'Gyro centered';
+}
+document.getElementById('padmenu').onclick = () => {
+  const dock = document.getElementById('dock');
+  dock.classList.toggle('open');
+  document.getElementById('padmenu').textContent = dock.classList.contains('open') ? 'Hide' : 'Menu';
+};
 document.getElementById('tilt').onclick = async () => {
   tiltOn = !tiltOn; document.getElementById('tilt').classList.toggle('on', tiltOn);
   if (tiltOn && typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) {
     try { await DeviceOrientationEvent.requestPermission(); } catch (e) {}
   }
+  if (tiltOn) recenterGyro();
 };
+document.getElementById('recenter').onclick = () => recenterGyro();
 window.addEventListener('deviceorientation', (e) => { gamma = e.gamma || 0; beta = e.beta || 0; });
 document.getElementById('mic').onclick = async () => {
+  if (document.getElementById('micframe')) return;
   phoneMic = !phoneMic; document.getElementById('mic').classList.toggle('on', phoneMic); sendCfg();
-  if (!phoneMic) { stopPhoneMic(); return; }
+  if (!phoneMic) { stopPhoneMic(); askMicFrame(false); return; }
   await startPhoneMic();
 };
+let micOrigin = '';
+function askMicFrame(on) {
+  const frame = document.getElementById('micframe');
+  if (!frame || !frame.contentWindow || !micOrigin) return false;
+  frame.contentWindow.postMessage({op:'set', on: !!on}, micOrigin);
+  return true;
+}
+function placeMicFrame() {
+  const btn = document.getElementById('mic');
+  const frame = document.getElementById('micframe');
+  if (!btn || !frame) return;
+  const r = btn.getBoundingClientRect();
+  frame.style.left = r.left + 'px';
+  frame.style.top = r.top + 'px';
+  frame.style.width = r.width + 'px';
+  frame.style.height = r.height + 'px';
+}
+function sendMicPcm(buffer) {
+  if (!phoneMic || ws.readyState !== 1) return;
+  const slice = new Int16Array(buffer);
+  const packet = new Uint8Array(slice.byteLength + 1);
+  packet[0] = 1;
+  packet.set(new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength), 1);
+  ws.send(packet);
+}
+window.addEventListener('message', (ev) => {
+  if (!micOrigin || ev.origin !== micOrigin) return;
+  if (ev.data && ev.data.op === 'mic') {
+    phoneMic = !!ev.data.on;
+    document.getElementById('mic').classList.toggle('on', phoneMic);
+    sendCfg();
+    if (ev.data.error) status.textContent = 'Tap Mic and choose Allow';
+    else status.textContent = phoneMic ? 'Mic on' : 'Mic off';
+    if (!phoneMic) stopPhoneMic();
+    return;
+  }
+  if (ev.data instanceof ArrayBuffer) sendMicPcm(ev.data);
+});
+async function loadMicFrame() {
+  try {
+    const res = await fetch('/mic-origin', {cache:'no-store'});
+    const data = await res.json();
+    if (!data.url) return;
+    micOrigin = data.url;
+    let frame = document.getElementById('micframe');
+    if (!frame) {
+      frame = document.createElement('iframe');
+      frame.id = 'micframe';
+      frame.allow = 'microphone';
+      frame.style.cssText = 'position:fixed;z-index:30;border:0;background:transparent;border-radius:999px;overflow:hidden';
+      document.body.appendChild(frame);
+    }
+    const next = micOrigin + '/mic.html?parent=' + encodeURIComponent(location.origin);
+    if (frame.src !== next) frame.src = next;
+    placeMicFrame();
+  } catch (e) {}
+}
+setInterval(() => { if (!micOrigin) loadMicFrame(); else placeMicFrame(); }, 700);
+window.addEventListener('resize', placeMicFrame);
 document.getElementById('pcmic').onclick = () => {
   pcMic = !pcMic;
   document.getElementById('pcmic').classList.toggle('on', pcMic);
   if (pcMic) unlockAudio();
   sendCfg();
 };
+const heldBits = new Map();
 document.querySelectorAll('button[data-bit]').forEach((btn) => {
   const bit = Number(btn.dataset.bit);
-  const down = (e) => { e.preventDefault(); btn.setPointerCapture(e.pointerId); bits.add(bit); btn.classList.add('on'); };
-  const up = (e) => { e.preventDefault(); bits.delete(bit); btn.classList.remove('on'); };
-  btn.addEventListener('pointerdown', down);
-  btn.addEventListener('pointerup', up);
-  btn.addEventListener('pointercancel', up);
-  btn.addEventListener('lostpointercapture', up);
+  btn.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    bits.add(bit);
+    btn.classList.add('on');
+    heldBits.set(e.pointerId, bit);
+    try { btn.setPointerCapture(e.pointerId); } catch (err) {}
+  });
 });
+function releaseBit(e) {
+  const bit = heldBits.get(e.pointerId);
+  if (bit == null) return;
+  heldBits.delete(e.pointerId);
+  let still = false;
+  heldBits.forEach((value) => { if (value === bit) still = true; });
+  if (still) return;
+  bits.delete(bit);
+  document.querySelectorAll('button[data-bit]').forEach((btn) => {
+    if (Number(btn.dataset.bit) === bit) btn.classList.remove('on');
+  });
+}
+window.addEventListener('pointerup', releaseBit);
+window.addEventListener('pointercancel', releaseBit);
 document.addEventListener('contextmenu', (e) => e.preventDefault());
 document.addEventListener('selectstart', (e) => e.preventDefault());
 ['gesturestart','gesturechange','gestureend'].forEach((t) => document.addEventListener(t, (e) => e.preventDefault()));
@@ -735,23 +866,15 @@ if (window.visualViewport) {
   window.visualViewport.addEventListener('resize', lockScale);
   window.visualViewport.addEventListener('scroll', lockScale);
 }
-function goFull() {
-  const el = document.documentElement;
-  if (document.fullscreenElement || document.webkitFullscreenElement) return;
-  const req = el.requestFullscreen || el.webkitRequestFullscreen;
-  if (req) req.call(el).catch(() => {});
-}
-let didFull = false;
 document.addEventListener('pointerdown', () => {
   unlockAudio();
-  if (!didFull) { didFull = true; goFull(); }
   if (phoneMic || wantMic) startPhoneMic();
 });
 function bindStick(id, xk, yk, invertY, reach, clickBit) {
   const el = document.getElementById(id), knob = el.querySelector('.knob');
-  let origin = null, lastTap = 0, clicked = false;
+  let origin = null, pointer = null, lastTap = 0, clicked = false;
   const move = (e) => {
-    if (!origin) return;
+    if (pointer !== e.pointerId || !origin) return;
     const radius = el.getBoundingClientRect().width * reach;
     let dx = e.clientX - origin.x, dy = e.clientY - origin.y;
     const dist = Math.hypot(dx, dy) || 1;
@@ -760,7 +883,9 @@ function bindStick(id, xk, yk, invertY, reach, clickBit) {
     axes[xk] = dx / radius;
     axes[yk] = (invertY ? -dy : dy) / radius;
   };
-  const end = () => {
+  const end = (e) => {
+    if (pointer == null || (e && e.pointerId !== pointer)) return;
+    pointer = null;
     origin = null;
     knob.style.transform = '';
     axes[xk] = 0; axes[yk] = 0;
@@ -768,6 +893,7 @@ function bindStick(id, xk, yk, invertY, reach, clickBit) {
     else { rxF = 0; ryF = 0; }
   };
   el.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.preventDefault();
     const now = Date.now();
     if (clickBit && now - lastTap < 280) {
@@ -776,17 +902,27 @@ function bindStick(id, xk, yk, invertY, reach, clickBit) {
       if (clicked) bits.add(clickBit); else bits.delete(clickBit);
     }
     lastTap = now;
+    pointer = e.pointerId;
     origin = { x: e.clientX, y: e.clientY };
-    el.setPointerCapture(e.pointerId);
+    try { el.setPointerCapture(e.pointerId); } catch (err) {}
     axes[xk] = 0; axes[yk] = 0;
   });
-  el.addEventListener('pointermove', (e) => { if (el.hasPointerCapture(e.pointerId)) move(e); });
-  el.addEventListener('pointerup', end);
-  el.addEventListener('pointercancel', end);
-  el.addEventListener('lostpointercapture', end);
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', end);
+  window.addEventListener('pointercancel', end);
 }
 bindStick('ls', 'lx', 'ly', true, 0.40, 16384);
 bindStick('rs', 'rx', 'ry', false, 0.38, 32768);
+(function () {
+  const android = /Android/i.test(navigator.userAgent) && location.hash !== '#web';
+  if (!android) { connectPad(); return; }
+  const deep = 'phonepad://connect?host=' + encodeURIComponent(location.hostname) + '&port=' + encodeURIComponent(location.port || '8080');
+  let left = false;
+  document.addEventListener('visibilitychange', () => { if (document.hidden) left = true; });
+  window.addEventListener('pagehide', () => { left = true; });
+  setTimeout(() => { location.href = deep; }, 30);
+  setTimeout(() => { if (!left && !document.hidden) connectPad(); }, 1000);
+})();
 </script>
 </body></html>
 ''';
