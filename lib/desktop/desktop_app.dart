@@ -62,6 +62,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
   bool _audioAgain = false;
   final ValueNotifier<PadFrame> _live = ValueNotifier<PadFrame>(PadFrame());
   Timer? _routeTimer;
+  Timer? _driverWatch;
   final VigemPad _pad = VigemPad();
   final VoiceIo _voice = VoiceIo();
   late final PadHost _host = PadHost(
@@ -106,10 +107,11 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
     });
     unawaited(windowManager.setIgnoreMouseEvents(false));
     if (_alwaysOnTop) unawaited(windowManager.setAlwaysOnTop(true));
+    await DriverSetup.startInstalledDrivers();
     final xbox = await DriverSetup.driverInstalled();
     final cable = await PhoneSpeakers.endpointReady();
     if (!mounted) return;
-    final ready = done && xbox && cable;
+    final ready = xbox && cable;
     setState(() {
       _loading = false;
       _xboxReady = xbox;
@@ -117,7 +119,20 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
       _step = ready ? 2 : (done ? 1 : 0);
       _status = '';
     });
-    if (ready) unawaited(_openSession());
+    if (ready) {
+      unawaited(_openSession());
+    } else {
+      _driverWatch?.cancel();
+      _driverWatch = Timer.periodic(const Duration(seconds: 3), (_) async {
+        if (!mounted || _step == 2 || _driversBusy) return;
+        await DriverSetup.startInstalledDrivers();
+        await _refreshDrivers();
+        if (_xboxReady && _cableReady) {
+          _driverWatch?.cancel();
+          unawaited(_openSession());
+        }
+      });
+    }
   }
 
   Future<void> _refreshDrivers() async {
@@ -307,6 +322,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
         }
       }
       _host.browserOnly = _browserOnly;
+      await DriverSetup.startInstalledDrivers();
       final url = await _host.start();
       final adapters = await PadHost.listAdapters();
       final prefs = await SharedPreferences.getInstance();
@@ -320,6 +336,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
         _status = '';
         _padError = padNote;
       });
+      unawaited(_watchJoinUrl());
       unawaited(_loadOutputs());
     } catch (error) {
       if (!mounted) return;
@@ -533,7 +550,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
   }
 
   Future<void> _copyLink() async {
-    await Clipboard.setData(ClipboardData(text: _joinUrl));
+    await Clipboard.setData(ClipboardData(text: _scanUrl));
     if (!mounted) return;
     setState(() => _copied = 'Link copied');
     await Future<void>.delayed(const Duration(seconds: 2));
@@ -541,8 +558,8 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
   }
 
   Future<void> _openLink() async {
-    if (_joinUrl.isEmpty) return;
-    await Process.run('cmd', ['/c', 'start', '', _joinUrl]);
+    if (_scanUrl.isEmpty) return;
+    await Process.run('cmd', ['/c', 'start', '', _scanUrl]);
   }
 
   Future<void> _refreshAdapters() async {
@@ -584,13 +601,11 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
 
   void _disconnectPhone() => _host.disconnectPhone();
 
+  String get _scanUrl => _host.lanJoinUrl;
+
   String get _endpoint {
-    try {
-      final uri = Uri.parse(_joinUrl);
-      return '${uri.host}:${uri.port}';
-    } catch (_) {
-      return _host.advertiseIp;
-    }
+    final port = Uri.tryParse(_host.lanJoinUrl)?.port ?? 8080;
+    return '${_host.advertiseIp}:$port';
   }
 
   @override
@@ -598,10 +613,27 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
     unawaited(_closeWindow());
   }
 
+  Future<void> _watchJoinUrl() async {
+    for (var i = 0; i < 40; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      if (!mounted || _step != 2) return;
+      final next = _host.lanJoinUrl;
+      if (next.isNotEmpty && next != _joinUrl) {
+        setState(() => _joinUrl = next);
+      }
+      if (_host.micOrigin.isNotEmpty) return;
+    }
+  }
+
   Future<void> _closeWindow() async {
+    _routeTimer?.cancel();
+    _driverWatch?.cancel();
     _pad.close();
     await _shutdownAudio(restore: true);
     await _host.close();
+    try {
+      await Process.run('taskkill', ['/IM', 'cloudflared.exe', '/F']);
+    } catch (_) {}
     await windowManager.setPreventClose(false);
     await windowManager.destroy();
   }
@@ -611,6 +643,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
     windowManager.removeListener(this);
     _live.dispose();
     _routeTimer?.cancel();
+    _driverWatch?.cancel();
     _voice.stop();
     _pad.close();
     unawaited(_host.close());
@@ -904,7 +937,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
         PadEnter(
           delay: const Duration(milliseconds: 90),
           child: Text(
-            'Each driver asks Windows once. If one cannot be installed, the reason is shown here.',
+            'Phone Pad uses a driver already on this PC when it can. Install only asks Windows if something is missing or broken.',
             textAlign: TextAlign.center,
             style: TextStyle(fontSize: 15, height: 1.45, color: p.secondary),
           ),
@@ -1079,7 +1112,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
           Text('Scan to connect', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700, letterSpacing: -0.6, color: p.text)),
           const SizedBox(height: 6),
           Text(
-            'Scan with Phone Pad, or with the phone camera. The app opens full screen.',
+            'Scan with the phone camera. It opens the controller in the browser.',
             style: TextStyle(color: p.secondary, height: 1.4, fontSize: 13),
           ),
           const SizedBox(height: 18),
@@ -1093,11 +1126,21 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
                 duration: PadMotion.pair,
                 switchInCurve: PadMotion.curve,
                 child: _joinUrl.isEmpty
-                    ? const SizedBox(key: ValueKey('qr-wait'), width: 168, height: 168, child: Center(child: CircularProgressIndicator(color: PadTheme.accent)))
-                    : QrImageView(key: ValueKey(_host.appJoinUrl), data: _host.appJoinUrl, size: 168, backgroundColor: Colors.white),
+                    ? const SizedBox(key: ValueKey('qr-wait'), width: 188, height: 188, child: Center(child: CircularProgressIndicator(color: PadTheme.accent)))
+                    : QrImageView(
+                        key: ValueKey(_scanUrl),
+                        data: _scanUrl,
+                        size: 188,
+                        backgroundColor: Colors.white,
+                        errorCorrectionLevel: QrErrorCorrectLevel.M,
+                      ),
               ),
             ),
           ),
+          if (_scanUrl.startsWith('http')) ...[
+            const SizedBox(height: 10),
+            Text(_scanUrl, textAlign: TextAlign.center, style: TextStyle(color: p.secondary, fontSize: 12, height: 1.3)),
+          ],
           const SizedBox(height: 14),
           Row(
             children: [
@@ -1129,7 +1172,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
               if (ip == null) return;
               setState(() {
                 _host.advertiseIp = ip;
-                _joinUrl = _host.joinUrl;
+                _joinUrl = _host.lanJoinUrl;
               });
             },
           ),
@@ -1208,7 +1251,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
         children: [
           _audioToggle(p, 'Play on this PC', 'Phone mic plays here', _hearLocal, (v) => _setAudio(hearLocal: v)),
           Container(width: 1, height: 42, color: p.line.withValues(alpha: 0.7)),
-          _audioToggle(p, 'Hear the phone', 'Tap Mic on the pad, then Allow', _phoneMic, _connected ? (v) => _setAudio(phoneMic: v) : null),
+          _audioToggle(p, 'Hear the phone', 'Scan the code, tap Mic, then Allow', _phoneMic, _connected ? (v) => _setAudio(phoneMic: v) : null),
           Container(width: 1, height: 42, color: p.line.withValues(alpha: 0.7)),
           _audioToggle(p, 'PC sound to phone', 'YouTube and games also play on the phone', _pcMic, _connected && !_audioBusy ? (v) => _setAudio(pcMic: v) : null),
         ],
@@ -1547,7 +1590,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
             children: [
               const PadSection('Drivers'),
               Text(
-                'Windows will ask before each install. You can add them one at a time, or all at once.',
+                'Already installed drivers are detected automatically. Install repairs a broken driver or adds a missing one.',
                 style: TextStyle(color: p.secondary, height: 1.4, fontSize: 13),
               ),
               const SizedBox(height: 12),
@@ -1579,7 +1622,7 @@ class _DesktopAppState extends State<DesktopApp> with WindowListener {
               const PadSection('About'),
               Text('Phone Pad', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: p.text)),
               const SizedBox(height: 4),
-              Text('Version 1.0.1', style: TextStyle(color: p.secondary)),
+              Text('Version 1.0.3', style: TextStyle(color: p.secondary)),
               const SizedBox(height: 12),
               Text('Use your phone as an Xbox controller on the same Wi-Fi. Games see a virtual Xbox 360 pad.', style: TextStyle(height: 1.4, color: p.secondary)),
               const SizedBox(height: 16),

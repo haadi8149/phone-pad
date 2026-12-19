@@ -49,21 +49,29 @@ class PadDrivers {
       case PadDriverId.xbox:
         return DriverSetup.driverInstalled();
       case PadDriverId.audio:
-        return PhoneSpeakers.installed;
+        return PhoneSpeakers.endpointReady();
     }
   }
 
   static Future<void> install(PadDriverId id, void Function(String) onStatus) async {
     switch (id) {
       case PadDriverId.xbox:
-        await DriverSetup.downloadRequirements(onStatus);
-        for (var i = 0; i < 40; i++) {
-          if (await DriverSetup.driverInstalled()) return;
-          await Future<void>.delayed(const Duration(seconds: 2));
-          onStatus('Waiting for the Xbox driver to finish…');
+        if (await DriverSetup.driverInstalled()) {
+          onStatus('Xbox driver already installed');
+          return;
         }
-        throw StateError('The Xbox driver did not start. Windows shows a permission window for ViGEmBus. Approve it, then press Install again.');
+        await DriverSetup.downloadRequirements(onStatus);
+        for (var i = 0; i < 12; i++) {
+          if (await DriverSetup.driverInstalled()) return;
+          await Future<void>.delayed(const Duration(seconds: 1));
+          onStatus('Starting the Xbox driver…');
+        }
+        throw StateError('The Xbox driver did not start. Approve the Windows prompt, then press Install again.');
       case PadDriverId.audio:
+        if (await PhoneSpeakers.endpointReady()) {
+          onStatus('Audio cable already installed');
+          return;
+        }
         onStatus('Starting the audio cable…');
         await PhoneSpeakers.ensureInstalled();
     }

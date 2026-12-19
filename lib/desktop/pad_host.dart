@@ -94,7 +94,7 @@ class PadHost {
     }
     _server = server;
     server.listen(_serve);
-    unawaited(_bridge.start());
+    unawaited(_bridge.start(targetPort: server.port));
     return joinUrl;
   }
 
@@ -138,7 +138,10 @@ class PadHost {
       if (request.uri.path == '/mic-origin') {
         request.response.headers.contentType = ContentType.json;
         request.response.headers.set('Cache-Control', 'no-store');
-        request.response.write(jsonEncode({'url': _bridge.origin}));
+        request.response.write(jsonEncode({
+          'url': _bridge.origin,
+          'error': _bridge.lastError,
+        }));
         await request.response.close();
         return;
       }
@@ -193,12 +196,16 @@ class PadHost {
       await request.response.close();
   }
 
-  static const assetVersion = '35';
+  static const assetVersion = '37';
 
-  String get joinUrl {
+  String get lanJoinUrl {
     final port = _server?.port ?? 8080;
     return 'http://$advertiseIp:$port/play?v=$assetVersion';
   }
+
+  String get joinUrl => lanJoinUrl;
+
+  String get micOrigin => _bridge.origin;
 
   String get appJoinUrl {
     final port = _server?.port ?? 8080;
@@ -615,9 +622,24 @@ async function openMicStream() {
 async function startPhoneMic() {
   wantMic = true;
   if (micStream) return;
-  if (askMicFrame(true)) return;
   if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    status.textContent = 'Tap Mic and choose Allow';
+    status.textContent = 'Opening the microphone…';
+    for (let i = 0; i < 30; i++) {
+      try {
+        const res = await fetch('/mic-origin', {cache:'no-store'});
+        const data = await res.json();
+        if (data.url) {
+          location.replace(data.url + '/play?v=37&mic=1');
+          return;
+        }
+        if (data.error) {
+          status.textContent = data.error;
+          return;
+        }
+      } catch (e) {}
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+    status.textContent = 'Microphone needs internet on this phone and the PC. Connect both, then tap Mic again.';
     return;
   }
   try {
@@ -746,70 +768,15 @@ document.getElementById('tilt').onclick = async () => {
 document.getElementById('recenter').onclick = () => recenterGyro();
 window.addEventListener('deviceorientation', (e) => { gamma = e.gamma || 0; beta = e.beta || 0; });
 document.getElementById('mic').onclick = async () => {
-  if (document.getElementById('micframe')) return;
   phoneMic = !phoneMic; document.getElementById('mic').classList.toggle('on', phoneMic); sendCfg();
-  if (!phoneMic) { stopPhoneMic(); askMicFrame(false); return; }
+  if (!phoneMic) { stopPhoneMic(); return; }
   await startPhoneMic();
 };
-let micOrigin = '';
-function askMicFrame(on) {
-  const frame = document.getElementById('micframe');
-  if (!frame || !frame.contentWindow || !micOrigin) return false;
-  frame.contentWindow.postMessage({op:'set', on: !!on}, micOrigin);
-  return true;
+if (new URLSearchParams(location.search).get('mic') === '1') {
+  phoneMic = true;
+  document.getElementById('mic').classList.add('on');
+  status.textContent = 'Tap Mic, then Allow';
 }
-function placeMicFrame() {
-  const btn = document.getElementById('mic');
-  const frame = document.getElementById('micframe');
-  if (!btn || !frame) return;
-  const r = btn.getBoundingClientRect();
-  frame.style.left = r.left + 'px';
-  frame.style.top = r.top + 'px';
-  frame.style.width = r.width + 'px';
-  frame.style.height = r.height + 'px';
-}
-function sendMicPcm(buffer) {
-  if (!phoneMic || ws.readyState !== 1) return;
-  const slice = new Int16Array(buffer);
-  const packet = new Uint8Array(slice.byteLength + 1);
-  packet[0] = 1;
-  packet.set(new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength), 1);
-  ws.send(packet);
-}
-window.addEventListener('message', (ev) => {
-  if (!micOrigin || ev.origin !== micOrigin) return;
-  if (ev.data && ev.data.op === 'mic') {
-    phoneMic = !!ev.data.on;
-    document.getElementById('mic').classList.toggle('on', phoneMic);
-    sendCfg();
-    if (ev.data.error) status.textContent = 'Tap Mic and choose Allow';
-    else status.textContent = phoneMic ? 'Mic on' : 'Mic off';
-    if (!phoneMic) stopPhoneMic();
-    return;
-  }
-  if (ev.data instanceof ArrayBuffer) sendMicPcm(ev.data);
-});
-async function loadMicFrame() {
-  try {
-    const res = await fetch('/mic-origin', {cache:'no-store'});
-    const data = await res.json();
-    if (!data.url) return;
-    micOrigin = data.url;
-    let frame = document.getElementById('micframe');
-    if (!frame) {
-      frame = document.createElement('iframe');
-      frame.id = 'micframe';
-      frame.allow = 'microphone';
-      frame.style.cssText = 'position:fixed;z-index:30;border:0;background:transparent;border-radius:999px;overflow:hidden';
-      document.body.appendChild(frame);
-    }
-    const next = micOrigin + '/mic.html?parent=' + encodeURIComponent(location.origin);
-    if (frame.src !== next) frame.src = next;
-    placeMicFrame();
-  } catch (e) {}
-}
-setInterval(() => { if (!micOrigin) loadMicFrame(); else placeMicFrame(); }, 700);
-window.addEventListener('resize', placeMicFrame);
 document.getElementById('pcmic').onclick = () => {
   pcMic = !pcMic;
   document.getElementById('pcmic').classList.toggle('on', pcMic);
@@ -914,7 +881,7 @@ function bindStick(id, xk, yk, invertY, reach, clickBit) {
 bindStick('ls', 'lx', 'ly', true, 0.40, 16384);
 bindStick('rs', 'rx', 'ry', false, 0.38, 32768);
 (function () {
-  const android = /Android/i.test(navigator.userAgent) && location.hash !== '#web';
+  const android = /Android/i.test(navigator.userAgent) && location.hash !== '#web' && !/trycloudflare\.com$/i.test(location.hostname);
   if (!android) { connectPad(); return; }
   const deep = 'phonepad://connect?host=' + encodeURIComponent(location.hostname) + '&port=' + encodeURIComponent(location.port || '8080');
   let left = false;

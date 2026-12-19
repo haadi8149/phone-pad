@@ -1,5 +1,5 @@
 # Removes everything Phone Pad installed: virtual Xbox driver, virtual audio
-# cable, certificates, and app settings. Restores a real playback device first.
+# cable, certificates, helper processes, and leftover folders.
 $ErrorActionPreference = 'Continue'
 $log = Join-Path $env:TEMP 'PhonePad-uninstall.log'
 function Write-Log([string]$line) {
@@ -14,8 +14,9 @@ function Invoke-PnP([string[]]$PnPArgs) {
   return $out
 }
 
-Get-Process | Where-Object { $_.ProcessName -match '^(phone_pad|VBCABLE_Setup|VBCABLE_Setup_x64)$' } |
-  Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process | Where-Object {
+  $_.ProcessName -match '^(phone_pad|VBCABLE_Setup|VBCABLE_Setup_x64|cloudflared|ViGEmBusSetup)$'
+} | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 1
 
 $pad = Join-Path $env:LOCALAPPDATA 'PhonePad'
@@ -67,9 +68,9 @@ function Get-PhonePadDevices {
   @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object {
     $name = [string]$_.FriendlyName
     $id = [string]$_.InstanceId
-    ($name -match 'VB-Audio|CABLE Input|CABLE Output|CABLE In 16|Nefarius Virtual Gamepad') -or
+    ($name -match 'VB-Audio|CABLE Input|CABLE Output|CABLE In 16|Nefarius Virtual Gamepad|ViGEm') -or
       ($id -match 'VBAudioVAC|ViGEm|Nefarius') -or
-      ($id -match '^USB\\VID_045E&PID_028E\\\d+$')
+      ($id -match '^USB\\VID_045E&PID_028E\\')
   })
 }
 
@@ -78,32 +79,59 @@ function Remove-PhonePadDevices {
   Write-Log ("devices " + $devices.Count)
   foreach ($device in $devices) {
     Invoke-PnP @('/remove-device', $device.InstanceId) | Out-Null
+    Disable-PnpDevice -InstanceId $device.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+    & pnputil.exe /remove-device $device.InstanceId 2>&1 | Out-Null
+  }
+}
+
+function Get-ViGEmProducts {
+  $found = @()
+  foreach ($root in @(
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+  )) {
+    if (-not (Test-Path $root)) { continue }
+    Get-ChildItem $root -ErrorAction SilentlyContinue | ForEach-Object {
+      $props = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+      $name = [string]$props.DisplayName
+      $publisher = [string]$props.Publisher
+      if ($name -match 'ViGEm|Nefarius Virtual Gamepad' -or $publisher -match 'Nefarius') {
+        $found += [pscustomobject]@{ Code = $_.PSChildName; Name = $name; Uninstall = [string]$props.UninstallString }
+      }
+    }
+  }
+  return $found
+}
+
+function Uninstall-ViGEmProducts {
+  foreach ($product in @(Get-ViGEmProducts)) {
+    $code = $product.Code
+    Write-Log "remove product $($product.Name) $code"
+    if ($code -match '^\{[0-9A-Fa-f-]+\}$') {
+      $proc = Start-Process -FilePath msiexec.exe -ArgumentList "/x $code /qn /norestart" -Wait -PassThru
+      Write-Log "msiexec exit $($proc.ExitCode)"
+    } elseif ($product.Uninstall) {
+      Write-Log "uninstall string $($product.Uninstall)"
+    }
+  }
+  $setup = @(
+    (Join-Path $pad 'ViGEmBusSetup.exe'),
+    (Join-Path ${env:ProgramFiles} 'Phone Pad\setup\ViGEmBusSetup.exe')
+  ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+  if ($setup) {
+    Write-Log "ViGEmBusSetup uninstall $setup"
+    $proc = Start-Process -FilePath $setup -ArgumentList @('/uninstall', '/quiet', '/norestart') -Wait -PassThru
+    Write-Log "ViGEmBusSetup exit $($proc.ExitCode)"
   }
 }
 
 Remove-PhonePadDevices
+Uninstall-ViGEmProducts
 
 foreach ($svc in @('ViGEmBus', 'VBAudioVACMME')) {
   & sc.exe stop $svc 2>&1 | Out-Null
   $deleted = & sc.exe delete $svc 2>&1 | Out-String
   Write-Log ("service $svc " + ($deleted -replace '\s+', ' ').Trim())
-}
-
-$uninstallRoots = @(
-  'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
-  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
-)
-foreach ($root in $uninstallRoots) {
-  if (-not (Test-Path $root)) { continue }
-  Get-ChildItem $root -ErrorAction SilentlyContinue | ForEach-Object {
-    $props = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
-    if ($props.DisplayName -notmatch 'ViGEm') { return }
-    $code = $_.PSChildName
-    if ($code -notmatch '^\{[0-9A-Fa-f-]+\}$') { return }
-    Write-Log "msiexec /x $code"
-    $proc = Start-Process -FilePath msiexec.exe -ArgumentList "/x $code /qn /norestart" -Wait -PassThru
-    Write-Log "msiexec exit $($proc.ExitCode)"
-  }
 }
 
 Remove-PhonePadDevices
@@ -118,16 +146,19 @@ function Remove-MatchingDrivers([string[]]$Needles) {
     }
     if (-not $hit) { continue }
     if ($block -match 'Published Name:\s+(oem\d+\.inf)') {
-      Invoke-PnP @('/delete-driver', $Matches[1], '/uninstall', '/force') | Out-Null
+      $oem = $Matches[1]
+      Invoke-PnP @('/delete-driver', $oem, '/uninstall', '/force') | Out-Null
+      Invoke-PnP @('/delete-driver', $oem, '/force') | Out-Null
     }
   }
 }
 
-$needles = @('vigembus', 'Nefarius', 'vbMmeCable', 'vbmmecable', 'VBAudio', 'VB-Audio')
-foreach ($pass in 1..3) {
+$needles = @('vigembus', 'ViGEm', 'Nefarius', 'vbMmeCable', 'vbmmecable', 'VBAudio', 'VB-Audio')
+foreach ($pass in 1..4) {
   Write-Log "driver pass $pass"
   Remove-MatchingDrivers $needles
   Remove-PhonePadDevices
+  Uninstall-ViGEmProducts
 }
 
 $categoryRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\MediaCategories'
@@ -143,7 +174,7 @@ foreach ($guid in @(
   }
 }
 
-foreach ($store in @('Cert:\CurrentUser\My', 'Cert:\LocalMachine\My')) {
+foreach ($store in @('Cert:\CurrentUser\My', 'Cert:\LocalMachine\My', 'Cert:\CurrentUser\Root', 'Cert:\LocalMachine\Root')) {
   Get-ChildItem $store -ErrorAction SilentlyContinue |
     Where-Object { $_.FriendlyName -eq 'PhonePad' -or $_.Subject -match 'CN=PhonePad' } |
     ForEach-Object {
@@ -155,13 +186,32 @@ foreach ($store in @('Cert:\CurrentUser\My', 'Cert:\LocalMachine\My')) {
 foreach ($dir in @(
   $pad,
   (Join-Path $env:APPDATA 'Phone Pad'),
-  (Join-Path $env:APPDATA 'com.phonepad')
+  (Join-Path $env:APPDATA 'com.phonepad'),
+  (Join-Path $env:LOCALAPPDATA 'Phone Pad'),
+  (Join-Path ${env:ProgramFiles} 'Nefarius Software Solutions\ViGEm Bus Driver'),
+  (Join-Path ${env:ProgramFiles} 'Nefarius Software Solutions'),
+  (Join-Path ${env:ProgramFiles} 'Phone Pad')
 )) {
-  if (Test-Path $dir) {
+  if ($dir -and (Test-Path $dir)) {
     Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Log "removed $dir"
+    if (Test-Path $dir) {
+      Write-Log "folder still locked $dir"
+    } else {
+      Write-Log "removed $dir"
+    }
   }
 }
+
+$leftoverDrivers = @()
+$enum = Invoke-PnP @('/enum-drivers')
+foreach ($needle in $needles) {
+  if ($enum -match [regex]::Escape($needle)) { $leftoverDrivers += $needle }
+}
+$leftoverDevices = @(Get-PhonePadDevices)
+$leftoverProducts = @(Get-ViGEmProducts)
+Write-Log ("leftover drivers " + ($leftoverDrivers -join ','))
+Write-Log ("leftover devices " + $leftoverDevices.Count)
+Write-Log ("leftover products " + $leftoverProducts.Count)
 
 & net.exe stop Audiosrv /y 2>&1 | Out-Null
 & net.exe start AudioEndpointBuilder 2>&1 | Out-Null

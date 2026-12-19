@@ -112,3 +112,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../dist/_setup/ViGEmClient.dll")
     DESTINATION "${CMAKE_INSTALL_PREFIX}/setup"
     COMPONENT Runtime)
 endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../dist/_setup/ViGEmBusSetup.exe")
+  install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../dist/_setup/ViGEmBusSetup.exe"
+    DESTINATION "${CMAKE_INSTALL_PREFIX}/setup"
+    COMPONENT Runtime)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../installer/ensure_drivers.ps1")
+  install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../installer/ensure_drivers.ps1"
+    DESTINATION "${CMAKE_INSTALL_PREFIX}"
+    COMPONENT Runtime)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../installer/uninstall_drivers.ps1")
+  install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../installer/uninstall_drivers.ps1"
+    DESTINATION "${CMAKE_INSTALL_PREFIX}"
+    COMPONENT Runtime)
+endif()

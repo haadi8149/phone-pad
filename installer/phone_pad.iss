@@ -1,5 +1,5 @@
 #define MyAppName "Phone Pad"
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.0.3"
 #define MyAppPublisher "Phone Pad"
 #define MyAppExeName "phone_pad.exe"
 #define MyAppURL "https://github.com/haadi8149/phone-pad"
@@ -37,6 +37,7 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 [Files]
 Source: "..\dist\PhonePad-Windows\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "uninstall_drivers.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "ensure_drivers.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -48,3 +49,9 @@ Filename: "{app}\{#MyAppExeName}"; Description: "Launch Phone Pad"; Flags: nowai
 
 [UninstallRun]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\uninstall_drivers.ps1"""; Flags: runhidden waituntilterminated; RunOnceId: "RemovePhonePadDrivers"
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}"
+Type: filesandordirs; Name: "{localappdata}\PhonePad"
+Type: filesandordirs; Name: "{userappdata}\Phone Pad"
+Type: filesandordirs; Name: "{localappdata}\Phone Pad"

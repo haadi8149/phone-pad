@@ -188,14 +188,83 @@ class DriverSetup {
     return '${result.stdout}\n${result.stderr}';
   }
 
-  static bool _busPresent(String text) => text.contains('ViGEmBus') && !text.contains('1060');
+  static bool _busPresent(String text) => text.contains('SERVICE_NAME') && text.contains('ViGEmBus') && !text.contains('1060');
+
+  static File? helperScript(String name) {
+    final exeDir = File(Platform.resolvedExecutable).parent.path;
+    for (final path in [
+      '$exeDir\\$name',
+      '$exeDir\\installer\\$name',
+      '${Directory.current.path}\\installer\\$name',
+    ]) {
+      final file = File(path);
+      if (file.existsSync()) return file;
+    }
+    return null;
+  }
+
+  static Future<String> runHelper(String action, {String setupExe = ''}) async {
+    final script = helperScript('ensure_drivers.ps1');
+    if (script == null) return '';
+    final resultFile = File('${folder.path}\\driver_result.txt');
+    try {
+      if (resultFile.existsSync()) resultFile.deleteSync();
+    } catch (_) {}
+    await folder.create(recursive: true);
+    final args = <String>[
+      '-NoProfile',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      script.path,
+      '-Action',
+      action,
+      '-ResultFile',
+      resultFile.path,
+    ];
+    if (setupExe.isNotEmpty) {
+      args.addAll(['-SetupExe', setupExe]);
+    }
+    final result = await Process.run('powershell', args);
+    if (resultFile.existsSync()) return resultFile.readAsStringSync().trim();
+    return '${result.stdout}'.trim();
+  }
+
+  static Future<void> startInstalledDrivers() async {
+    if (!Platform.isWindows) return;
+    await folder.create(recursive: true);
+    try {
+      await ensureClientLibrary();
+    } catch (_) {}
+    final status = await _busStatus();
+    if (_busPresent(status) && !status.contains('RUNNING')) {
+      await Process.run('sc', ['start', 'ViGEmBus']);
+    }
+    await Process.run('sc', ['start', 'VBAudioVACMME']);
+    if (_busPresent(await _busStatus()) && (await _busStatus()).contains('RUNNING')) return;
+    await runHelper('start');
+  }
 
   static Future<bool> driverInstalled() async {
     if (Platform.isWindows) {
-      if (!_busPresent(await _busStatus()) || !dllFile.existsSync()) return false;
-      if ((await _busStatus()).contains('RUNNING')) return true;
-      await Process.run('sc', ['start', 'ViGEmBus']);
-      return (await _busStatus()).contains('RUNNING');
+      try {
+        await ensureClientLibrary();
+      } catch (_) {}
+      var status = await _busStatus();
+      if (_busPresent(status) && status.contains('RUNNING') && _validLibrary(dllFile)) return true;
+      if (_busPresent(status) && !status.contains('RUNNING')) {
+        await Process.run('sc', ['start', 'ViGEmBus']);
+        status = await _busStatus();
+        if (status.contains('RUNNING') && _validLibrary(dllFile)) return true;
+      }
+      final detected = await runHelper('detect-xbox');
+      if (detected == 'ok') {
+        try {
+          await ensureClientLibrary();
+        } catch (_) {}
+        return _validLibrary(dllFile) && (await _busStatus()).contains('RUNNING');
+      }
+      return false;
     }
     if (Platform.isLinux) {
       return File('/dev/uinput').existsSync();
@@ -261,25 +330,49 @@ class DriverSetup {
 
   static Future<void> _installWindows(void Function(String) onStatus) async {
     await folder.create(recursive: true);
-    onStatus('Preparing the controller library…');
+    onStatus('Checking for an existing Xbox driver…');
     await ensureClientLibrary();
-    if (!await driverInstalled()) {
-      onStatus('Preparing the controller driver…');
-      final exe = File('${folder.path}\\ViGEmBusSetup.exe');
-      await _useBundled(exe, 'ViGEmBusSetup.exe');
-      if (!exe.existsSync() || exe.lengthSync() < 100000) {
-        onStatus('Downloading the controller driver…');
-        await _download(busUrl, exe);
-      }
-      onStatus('Windows will ask to install the driver. Approve it.');
+    if (await driverInstalled()) {
+      onStatus('Xbox driver already installed');
+      return;
+    }
+    onStatus('Preparing the controller driver…');
+    final exe = File('${folder.path}\\ViGEmBusSetup.exe');
+    await _useBundled(exe, 'ViGEmBusSetup.exe');
+    if (!exe.existsSync() || exe.lengthSync() < 100000) {
+      onStatus('Downloading the controller driver…');
+      await _download(busUrl, exe);
+    }
+    onStatus('Windows will ask to install or repair the driver. Approve it.');
+    final script = helperScript('ensure_drivers.ps1');
+    final resultFile = File('${folder.path}\\driver_result.txt');
+    if (script != null) {
+      final scriptLiteral = script.path.replaceAll("'", "''");
+      final exeLiteral = exe.path.replaceAll("'", "''");
+      final resultLiteral = resultFile.path.replaceAll("'", "''");
       await Process.run('powershell', [
         '-NoProfile',
         '-ExecutionPolicy',
         'Bypass',
         '-Command',
-        "Start-Process -FilePath '${exe.path.replaceAll("'", "''")}' -Verb RunAs -Wait",
+        "Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','$scriptLiteral','-Action','xbox','-SetupExe','$exeLiteral','-ResultFile','$resultLiteral' -Verb RunAs -Wait",
+      ]);
+    } else {
+      await Process.run('powershell', [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        "Start-Process -FilePath '${exe.path.replaceAll("'", "''")}' -ArgumentList '/quiet','/norestart' -Verb RunAs -Wait",
       ]);
     }
+    await startInstalledDrivers();
+    if (await driverInstalled()) return;
+    final detail = resultFile.existsSync() ? resultFile.readAsStringSync().trim() : '';
+    if (detail.startsWith('fail ')) {
+      throw StateError(detail.substring(5));
+    }
+    throw StateError('The Xbox driver did not start. Approve the Windows prompt, then press Install again.');
   }
 
   static Future<void> _installLinux(void Function(String) onStatus) async {

@@ -51,18 +51,28 @@ class PhoneSpeakers {
 
   /// True when Windows has a working VB-Cable endpoint, not merely a broken device.
   static Future<bool> endpointReady() async {
-    if (installed && (playbackNames().any(_isCable) || captureNames().any(_isCable))) {
+    if (playbackNames().any(_isCable) || captureNames().any(_isCable)) {
       _knownReady = true;
       return true;
     }
     if (!Platform.isWindows) return false;
+    await Process.run('sc', ['start', 'VBAudioVACMME']);
+    if (playbackNames().any(_isCable) || captureNames().any(_isCable)) {
+      _knownReady = true;
+      return true;
+    }
     final result = await Process.run('powershell', [
       '-NoProfile',
       '-Command',
-      "(Get-PnpDevice -Class Media -ErrorAction SilentlyContinue | Where-Object { \$_.FriendlyName -match 'VB-Audio|CABLE' -and \$_.Status -eq 'OK' } | Measure-Object).Count",
+      "(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { \$_.FriendlyName -match 'VB-Audio|CABLE Input|CABLE Output' -and \$_.Status -eq 'OK' } | Measure-Object).Count",
     ]);
     final count = int.tryParse('${result.stdout}'.trim()) ?? 0;
-    _knownReady = count > 0;
+    if (count > 0) {
+      _knownReady = true;
+      return true;
+    }
+    final detected = await DriverSetup.runHelper('detect-audio');
+    _knownReady = detected == 'ok';
     return _knownReady;
   }
 
@@ -641,7 +651,10 @@ class PhoneSpeakers {
 
   static Future<void> ensureInstalled() async {
     await _dir.create(recursive: true);
+    await DriverSetup.startInstalledDrivers();
     if (await endpointReady()) return;
+    final started = await DriverSetup.runHelper('audio');
+    if (started == 'ok' || await endpointReady()) return;
     final zip = File('${_dir.path}\\vbcable.zip');
     if (!zip.existsSync() || zip.lengthSync() < 20000) {
       try {
